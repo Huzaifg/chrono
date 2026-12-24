@@ -306,7 +306,8 @@ __global__ void UpdateActivityD(const Real4* posRadD,
 
 void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkersD, bool ad_suspended) {
     uint numBlocks, numThreads;
-    computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 1024, numBlocks, numThreads);
+    // Leave register headroom for FP64 activity checks across CRM worlds.
+    computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 256, numBlocks, numThreads);
 
     const Real radius = ad_suspended ? Real(0) : m_data_mgr.active_radius;
     UpdateActivityD<<<numBlocks, numThreads>>>(                                                                          //
@@ -318,6 +319,8 @@ void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkers
         thrust::raw_pointer_cast(m_data_mgr.ad_node2D_D.data()),                                                         //
         INT_32CAST(m_data_mgr.activityIdentifierOriginalD), INT_32CAST(m_data_mgr.extendedActivityIdentifierOriginalD),  //
         mR4CAST(sphMarkersD->rhoPresMuD));
+    if (m_check_errors)
+        gpuCheckError();
 }
 
 // -----------------------------------------------------------------------------
