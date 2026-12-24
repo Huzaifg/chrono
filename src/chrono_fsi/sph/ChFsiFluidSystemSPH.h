@@ -455,7 +455,7 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     void WriteParticleFile(const std::string& filename) const;
 
     /// Save current SPH particle and BCE marker data to files.
-    /// This function creates three CSV files for SPH particles, boundary BCE markers, and solid BCE markers data.
+    /// Streaming beds write each CSV snapshot synchronously to bound host memory use.
     void SaveParticleData(const std::string& dir) const;
 
     /// Save current FSI solid data to files.
@@ -552,10 +552,12 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     /// marker getters that take an array of indices.
     std::vector<int> FindParticlesInBox(const ChFrame<>& frame, const ChVector3d& size, MarkerGroup group = MarkerGroup::ALL);
 
-    /// Extract positions of the markers in the specified group.
+    /// Extract world positions in solver precision. For distant streaming windows use GetParticlePositions
+    /// to add the tile origin in double precision.
     std::vector<Real3> GetPositions(MarkerGroup group = MarkerGroup::ALL) const;
 
-    /// Return a device-resident view of all marker positions.
+    /// Return world marker positions on the device, in solver precision. Streaming windows project
+    /// local positions on demand, so request a fresh view after each step or window shift.
     /// This accessor does not copy marker data to the host. The returned device pointer remains owned by this SPH system
     /// and is valid until marker storage is resized or the SPH system is destroyed.
     ChFsiSphMarkerDeviceView GetMarkerDeviceView() const;
@@ -858,6 +860,7 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     void SynchronizeCopyStream() const;
 
     std::shared_ptr<ChFsiParamsSPH> m_paramsH;  ///< simulation parameters
+    double m_initial_spacing = 0.01;           ///< unrounded spacing for world-space tile coordinates
     bool m_force_proximity_search;
 
     std::unique_ptr<FsiDataManager> m_data_mgr;          ///< FSI data manager
@@ -902,6 +905,7 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     friend class ChFsiSystemSPH;
     friend class ChFsiInterfaceSPH;
     friend class ChFsiProblemSPH;
+    friend class ChFsiTerrainWindow;
     friend class ChFsiSplashsurfSPH;
     friend class ChSphVisualizationVSG;
 };

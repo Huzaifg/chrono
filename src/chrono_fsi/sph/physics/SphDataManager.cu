@@ -610,6 +610,10 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
     world_plan.Upload(sphMarkers_H->tauXyXzYzH, sphMarkers_D->tauXyXzYzD, copy);
     world_plan.Upload(sphMarkers_H->pcEvSvH, sphMarkers_D->pcEvSvD, copy);
 
+    // Streamed tiles use the device state and the window's depth profile after initialization.
+    if (streaming)
+        *sphMarkers_H = SphMarkerDataH{};
+
     fsiBodyState_D->Resize(num_fsi_bodies);
     fsiBodyState_H->Resize(num_fsi_bodies);
 
@@ -802,6 +806,25 @@ static std::vector<Real3> CopyRange(const thrust::device_vector<Real3>& data_D, 
     std::vector<Real3> data_H(range.second - range.first);
     thrust::copy(data_D.begin() + range.first, data_D.begin() + range.second, data_H.begin());
     return data_H;
+}
+
+// Keep the native device view in world coordinates without feeding rounded world positions back into SPH.
+struct WorldPosition {
+    double x, y;
+    __host__ __device__ Real4 operator()(Real4 pos) const {
+        pos.x = Real(x + pos.x);
+        pos.y = Real(y + pos.y);
+        return pos;
+    }
+};
+
+const thrust::device_vector<Real4>& FsiDataManager::WorldPositions() {
+    auto& local = sphMarkers_D->posRadD;
+    if (!streaming)
+        return local;
+    world_pos.resize(local.size());
+    thrust::transform(local.begin(), local.end(), world_pos.begin(), WorldPosition{terrain_origin.x(), terrain_origin.y()});
+    return world_pos;
 }
 
 std::vector<Real3> FsiDataManager::GetPositions(MarkerGroup group) {
@@ -1000,10 +1023,11 @@ std::vector<int> FsiDataManager::FindParticlesInBox(MarkerGroup group, const Rea
 }
 
 size_t FsiDataManager::GetCurrentGPUMemoryUsage() const {
-    size_t total_bytes = world_ends_D.capacity() * sizeof(SphWorldEnd);
+    size_t total_bytes = terrain_bytes + world_ends_D.capacity() * sizeof(SphWorldEnd);
 
     // SPH marker data
     total_bytes += sphMarkers_D->posRadD.capacity() * sizeof(Real4);
+    total_bytes += world_pos.capacity() * sizeof(Real4);
     total_bytes += sphMarkers_D->velMasD.capacity() * sizeof(Real3);
     total_bytes += sphMarkers_D->rhoPresMuD.capacity() * sizeof(Real4);
     total_bytes += sphMarkers_D->tauXxYyZzD.capacity() * sizeof(Real3);

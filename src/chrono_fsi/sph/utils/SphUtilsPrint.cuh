@@ -49,8 +49,8 @@ void saveParticleDataCFD(const std::string& dir,
                          const thrust::host_vector<int4>& referenceArray,
                          const thrust::host_vector<int4>& referenceArrayFEA);
 
-/// Save current CRM SPH data to files.
-/// Create separate files to write fluid, boundary BCE, rigid BCE, and flex BCE marker information.
+/// Save CRM markers in world coordinates, grouped by type.
+/// Streaming boundaries move with the window and are written at every output frame.
 /// The amount of data saved for each marker is controlled by the specified OutputLevel (e.g., for level CRM_FULL, the
 /// output includes stress).
 void saveParticleDataCRM(const std::string& dir, OutputLevel level, FsiDataManager& data_mgr);
@@ -64,7 +64,9 @@ void saveParticleDataCRM(const std::string& dir,
                          const thrust::device_vector<Real3>& tauXyXzYzD,
                          const thrust::device_vector<Real3>& pcEvSvD,
                          const thrust::host_vector<int4>& referenceArray,
-                         const thrust::host_vector<int4>& referenceArrayFEA);
+                         const thrust::host_vector<int4>& referenceArrayFEA,
+                         const ChVector3d& origin = VNULL,
+                         bool streaming = false);
 
 /// Save current FSI solid data.
 /// Append states and fluid forces at current time for all solids in the FSI problem.
@@ -81,7 +83,8 @@ void saveSolidData(const std::string& dir,
                    const thrust::device_vector<Real3>& force1DNodeD,
                    const thrust::device_vector<Real3>& pos2DNodeD,
                    const thrust::device_vector<Real3>& vel2DNodeD,
-                   const thrust::device_vector<Real3>& force2DNodeD);
+                   const thrust::device_vector<Real3>& force2DNodeD,
+                   const ChVector3d& origin = VNULL);
 
 /// Save current particle data to a CSV file.
 /// Write particle positions, velocities, rho, pressure, and mu.
@@ -90,12 +93,13 @@ void writeParticleFileCSV(const std::string& filename,
                           thrust::device_vector<Real4>& posRadD,
                           thrust::device_vector<Real3>& velMasD,
                           thrust::device_vector<Real4>& rhoPresMuD,
-                          thrust::host_vector<int4>& referenceArray);
+                          thrust::host_vector<int4>& referenceArray,
+                          const ChVector3d& origin = VNULL);
 
 /// Save current particle data to a JSON file for use with Splashsurf.
 /// Write particle positions.
 void writeParticleFileJSON(const std::string& filename, FsiDataManager& data_mgr);
-void writeParticleFileJSON(const std::string& filename, thrust::device_vector<Real4>& posRadD, thrust::host_vector<int4>& referenceArray);
+void writeParticleFileJSON(const std::string& filename, thrust::device_vector<Real4>& posRadD, thrust::host_vector<int4>& referenceArray, const ChVector3d& origin = VNULL);
 
 /// @} fsisph_utils
 

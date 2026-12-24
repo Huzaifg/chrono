@@ -4,6 +4,39 @@ Project CHRONO
 [![pipeline status](https://gitlab.com/uwsbel/chrono/badges/main/pipeline.svg)](https://gitlab.com/uwsbel/chrono/commits/main)
 [![BSD License](http://www.projectchrono.org/assets/logos/chrono-bsd.svg)](https://projectchrono.org/license-chrono.txt)
 
+## Features in this fork
+
+This public fork regularly integrates changes from [Project Chrono’s `main` branch](https://github.com/projectchrono/chrono/tree/main). We develop our own improvements across Chrono, with a focus on the Continuum Representation Model (CRM) for deformable terrain.
+
+The following features are available in this fork and have yet to land in upstream `main`.
+
+<!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
+
+### Streaming terrain for long rover drives · [PR #2](https://github.com/Huzaifg/chrono/pull/2)
+
+- `ConstructStreamingPatch` keeps a fixed number of tiles around the rover, so longer routes need no extra GPU memory.
+- Local coordinates preserve small displacements in single precision (FP32) far from the world origin.
+- A CPU cache restores deformation and stress on return visits. It grows with the number of changed tiles outside the window.
+
+### Moving active domains for wheels · [PR #1](https://github.com/Huzaifg/chrono/pull/1)
+
+- `SetActiveDomainCylinder` activates a full-depth cylinder of soil around each coupled rigid body.
+- The footprint follows the wheel center, ignores wheel spin and combines with active boxes in the same world.
+- Only active soil and its neighbor halo enter the sort and neighbor search. Inactive soil stays in memory with its deformation and stress.
+
+### Independent CRM worlds on one GPU · [Fork changes](https://github.com/Huzaifg/chrono/compare/993497459f42061d8d2139f76572845f280d634b...0424e908fb1507d662aa8b8807c2dda980f20be0) · [Upstream PR #913](https://github.com/projectchrono/chrono/pull/913)
+
+- `ChFsiCrmBatch` runs multiple simulations with separate soil states, multibody systems and controllers.
+- Worlds share GPU sorting, neighbor search and force evaluation. Their particles can occupy the same coordinates without interacting.
+- Each world can couple rigid bodies, ANCF cables and shells. OpenMP advances the CPU systems in parallel after the first step.
+
+### Fused CRM force and XSPH evaluation · [Commit 9934974](https://github.com/Huzaifg/chrono/commit/993497459f42061d8d2139f76572845f280d634b)
+
+- The CRM force kernel computes XSPH velocity smoothing in the same pass, even for a single simulation.
+- Reusing particle data avoids a second neighbor traversal and a separate GPU kernel launch.
+- Fixed-step CRM selects this path automatically with XSPH, the cubic spline kernel and bilateral artificial viscosity.
+
+## About Project Chrono
 
 Distributed under a permissive BSD license, Chrono is an open-source multi-physics package used to model and simulate:
 -	dynamics of large systems of connected rigid bodies governed by differential-algebraic equations (DAE)

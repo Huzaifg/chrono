@@ -110,6 +110,8 @@ set(FSISPH_BASE_FILES
     ChFsiDefinitionsSPH.h
     ChFsiParamsSPH.h
     ChFsiProblemSPH.h
+    ChFsiTerrainWindow.h
+    ChFsiTerrainWindow.cu
     ChFsiSystemSPH.h
     ChFsiInterfaceSPH.h
     ChFsiFluidSystemSPH.h
@@ -184,6 +186,7 @@ source_group("gpu" FILES ${FSISPH_GPU_FILES})
 # ------------------------------------------
 
 set(FSISPH_GPU_SOURCE_FILES
+    ChFsiTerrainWindow.cu
     ChFsiProblemSPH.cpp
     ChFsiSystemSPH.cpp
     ChFsiInterfaceSPH.cpp
