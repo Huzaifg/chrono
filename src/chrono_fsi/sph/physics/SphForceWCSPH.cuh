@@ -48,6 +48,7 @@ class SphForceWCSPH : public SphForce {
 
     // CRM
     void CrmApplyBC(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD);
+    template <bool FuseXsph>
     void CrmCalcRHS(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD);
 
     // CFD

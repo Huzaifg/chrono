@@ -576,7 +576,14 @@ void SphForceWCSPH::ForceSPH(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD, 
     // Impose boundary conditions and calculate derivatives
     if (m_data_mgr.paramsH->physics_problem == PhysicsProblem::CRM) {
         CrmApplyBC(sortedSphMarkersD);
-        CrmCalcRHS(sortedSphMarkersD);
+        // This fixed-step path can reuse each fluid pair for XSPH without reading a neighbor's derivatives.
+        const auto& p = *m_data_mgr.paramsH;
+        if (!p.use_variable_time_step && p.shifting_method == ShiftingMethod::XSPH && p.kernel_type == KernelType::CUBIC_SPLINE &&
+            p.viscosity_method == ViscosityMethod::ARTIFICIAL_BILATERAL) {
+            CrmCalcRHS<true>(sortedSphMarkersD);
+            return;
+        }
+        CrmCalcRHS<false>(sortedSphMarkersD);
     } else {
         CfdApplyBC(sortedSphMarkersD);
         CfdCalcRHS(sortedSphMarkersD);
@@ -1042,14 +1049,17 @@ void SphForceWCSPH::CfdApplyBC(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD
 // CrmCalcRHS
 // -----------------------------------------------------------------------------
 
+__device__ inline Real CrmArtificialViscosity(Real rho_a, Real rho_b) {
+    return -paramsD.artificial_viscosity * paramsD.h * paramsD.Cs * 2. / (rho_a + rho_b);
+}
+
+template <bool FuseXsph>
 __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
                                       const Real W_AB,
                                       const Real3 gradW,
                                       const Real3 dist3,
                                       const Real d,
-                                      const Real invd,
-                                      const Real4 posRadA,
-                                      const Real4 posRadB,
+                                      const Real equal_density_nu,
                                       const Real3 velMasA,
                                       const Real3 velMasB,
                                       const Real4 rhoPresMuA,
@@ -1065,7 +1075,9 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
     // Density Update
     Real derivRho = paramsD.markerMass * dot(velMasA - velMasB, gradW);
 
-    if (paramsD.use_delta_sph) {
+    // Equal densities cancel the diffusion term. Keep the full expression for interfaces and compressed soil.
+    const bool equal_density = FuseXsph && rhoPresMuA.x == rhoPresMuB.x && rhoPresMuA.x > 0;
+    if (paramsD.use_delta_sph && !equal_density) {
         // diffusion term in continuity equation, this helps smoothing out the large oscillation in pressure
         // field see S. Marrone et al., "delta-SPH model for simulating violent impact flows", Computer Methods in
         // Applied Mechanics and Engineering, 200(2011), pp 1526 --1542.
@@ -1101,7 +1113,7 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
     Real derivM1 = 0;
     Real vAB_rAB = dot(velMasA - velMasB, dist3);
     Real intermediate = vAB_rAB / (d * d + paramsD.epsMinMarkersDis * paramsD.h * paramsD.h);
-    if (IsFluidParticle(rhoPresMuB.w)) {
+    if (!FuseXsph && IsFluidParticle(rhoPresMuB.w)) {
         *max_vel_diff = fmax(*max_vel_diff, fabs(paramsD.h * intermediate));
     }
     switch (paramsD.viscosity_method) {
@@ -1109,7 +1121,7 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
             // Artificial Viscosity from Monaghan 1997
             // This has no viscous forces in the separation phase - used in SPH codes simulating fluids
             if (vAB_rAB < 0) {
-                Real nu = -paramsD.artificial_viscosity * paramsD.h * paramsD.Cs * 2. / (rhoPresMuA.x + rhoPresMuB.x);
+                Real nu = CrmArtificialViscosity(rhoPresMuA.x, rhoPresMuB.x);
                 // Real nu = -paramsD.artificial_viscosity * paramsD.h * paramsD.Cs * paramsD.invrho0;
                 derivM1 = -Mass * (nu * intermediate);
             }
@@ -1119,7 +1131,7 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
         case ViscosityMethod::ARTIFICIAL_BILATERAL: {
             // Artificial viscosity treatment from J J Monaghan (2005) "Smoothed particle hydrodynamics"
             // Here there is viscous force added even during the separation phase - makes the simulation more stable
-            Real nu = -paramsD.artificial_viscosity * paramsD.h * paramsD.Cs * 2. / (rhoPresMuA.x + rhoPresMuB.x);
+            Real nu = equal_density ? equal_density_nu : CrmArtificialViscosity(rhoPresMuA.x, rhoPresMuB.x);
             // Real nu = -paramsD.artificial_viscosity * paramsD.h * paramsD.Cs * paramsD.invrho0;
             derivM1 = -Mass * (nu * intermediate);
             break;
@@ -1166,6 +1178,7 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
     return mR4(derivVx, derivVy, derivVz, derivRho);
 }
 
+template <bool FuseXsph>
 __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
                              const Real3* __restrict__ sortedVelMas,
                              const Real4* __restrict__ sortedRhoPreMu,
@@ -1182,6 +1195,7 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
                              Real* __restrict__ sortedPosDivergence,
                              Real* __restrict__ courantViscousTimeStepD,
                              Real* __restrict__ accelerationTimeStepD,
+                             Real3* __restrict__ xsph,
                              volatile bool* error_flag) {
     uint id = blockIdx.x * blockDim.x + threadIdx.x;
     if (id >= numActive)
@@ -1189,6 +1203,10 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
 
     uint index = id;
 
+    if constexpr (FuseXsph) {
+        if (!IsFluidParticle(sortedRhoPreMu[index].w))
+            xsph[index] = mR3(0);
+    }
     if (IsBceWallMarker(sortedRhoPreMu[index].w))
         return;
 
@@ -1217,13 +1235,16 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
     const bool is_fluid_particle = IsFluidParticle(rhoPresMuA.w);
 
     // Cache constant parameters in registers
-    const KernelType kernelType = paramsD.kernel_type;
+    const KernelType kernelType = FuseXsph ? KernelType::CUBIC_SPLINE : paramsD.kernel_type;
     const Real ooh = paramsD.ooh;
     const Real d0 = paramsD.d0;
 
     Real nabla_r = 0;
     Real w_ini_inv = 1 / W3h(kernelType, d0, ooh);
     Real max_vel_diff = 0;
+    Real3 delta_v = mR3(0);
+    const Real radius = paramsD.h_multiplier * paramsD.h;
+    const Real equal_density_nu = FuseXsph ? CrmArtificialViscosity(rhoPresMuA.x, rhoPresMuA.x) : Real(0);
 
     // Get the interaction from neighbor particles
     // NLStart + 1 because the first element in neighbor list is the particle itself
@@ -1238,7 +1259,6 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
         Real3 posRadB = mR3(sortedPosRad[j]);
         Real3 dist3 = Distance(posRadA, posRadB);
         Real d = length(dist3);
-        Real invd = 1 / d;
         Real3 velMasB = sortedVelMas[j];
         Real3 TauXxYyZzB = sortedTauXxYyZz[j];
         Real3 TauXyXzYzB = sortedTauXyXzYz[j];
@@ -1254,11 +1274,19 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
 
         // Calculate dv/dt
         // Note: The SPH discretization chosen for gradW does not support the use of consistent discretization
-        derivVelRho += CrmCalcDvDt_D(w_ini_inv, w_AB, gradW, dist3, d, invd, sortedPosRad[index], sortedPosRad[j], velMasA, velMasB, rhoPresMuA, rhoPresMuB, TauXxYyZzA, TauXyXzYzA,
-                                     TauXxYyZzB, TauXyXzYzB, &max_vel_diff);
+        derivVelRho += CrmCalcDvDt_D<FuseXsph>(w_ini_inv, w_AB, gradW, dist3, d, equal_density_nu, velMasA, velMasB, rhoPresMuA, rhoPresMuB, TauXxYyZzA, TauXyXzYzA, TauXxYyZzB,
+                                               TauXyXzYzB, &max_vel_diff);
 
         if (is_fluid_particle) {
             Real3 vBA = velMasB - velMasA;
+
+            // Match the separate XSPH support test even when the neighbor list spans several steps.
+            if constexpr (FuseXsph) {
+                if (IsFluidParticle(rhoPresMuB.w) && dot(dist3, dist3) <= radius * radius) {
+                    Real rho_bar = 0.5f * (rhoPresMuA.x + rhoPresMuB.x);
+                    delta_v += vBA * w_AB / rho_bar;
+                }
+            }
 
             // accumulate velocity gradient
             Lxx += volumej * vBA.x * gradW.x;
@@ -1340,7 +1368,16 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
         derivVelRho += mR4(totalFluidBodyForce3, 0);
     }
 
-    if (is_fluid_particle) {
+    if constexpr (FuseXsph) {
+        if (is_fluid_particle) {
+            Real3 shift = paramsD.markerMass * paramsD.shifting_xsph_eps * delta_v;
+            xsph[index] = shift;
+            if (!IsFinite(shift)) {
+                printf("ERROR (CrmCalcRHS_D): non-finite XSPH velocity at particle %u.\n", index);
+                *error_flag = true;
+            }
+        }
+    } else if (is_fluid_particle) {
         courantViscousTimeStepD[index] = paramsD.h / (paramsD.Cs + max_vel_diff);
         Real intermediate = sqrtf(derivVelRho.x * derivVelRho.x + derivVelRho.y * derivVelRho.y + derivVelRho.z * derivVelRho.z);
         Real accT = sqrtf(paramsD.h / intermediate);
@@ -1352,16 +1389,17 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
     sortedDerivTauXyXzYz[index] = mR3(dTauxy, dTauxz, dTauyz);
 }
 
+template <bool FuseXsph>
 void SphForceWCSPH::CrmCalcRHS(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD) {
     gpuResetErrorFlag(m_errflagD);
 
-    computeGridSize(numActive, 256, numBlocks, numThreads);
-    CrmCalcRHS_D<<<numBlocks, numThreads>>>(mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
-                                            mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), U1CAST(m_data_mgr.numNeighborsPerPart),
-                                            U1CAST(m_data_mgr.neighborList), numActive, mR4CAST(m_data_mgr.derivVelRhoD), mR3CAST(m_data_mgr.derivTauXxYyZzD),
-                                            mR3CAST(m_data_mgr.derivTauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD), U1CAST(m_data_mgr.freeSurfaceIdD),
-                                            R1CAST(m_data_mgr.posDivergenceD), R1CAST(m_data_mgr.courantViscousTimeStepD),
-                                            R1CAST(m_data_mgr.accelerationTimeStepD), m_errflagD);
+    computeGridSize(numActive, FuseXsph ? 128 : 256, numBlocks, numThreads);
+    CrmCalcRHS_D<FuseXsph><<<numBlocks, numThreads>>>(mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
+                                                      mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), U1CAST(m_data_mgr.numNeighborsPerPart),
+                                                      U1CAST(m_data_mgr.neighborList), numActive, mR4CAST(m_data_mgr.derivVelRhoD), mR3CAST(m_data_mgr.derivTauXxYyZzD),
+                                                      mR3CAST(m_data_mgr.derivTauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD), U1CAST(m_data_mgr.freeSurfaceIdD),
+                                                      R1CAST(m_data_mgr.posDivergenceD), R1CAST(m_data_mgr.courantViscousTimeStepD), R1CAST(m_data_mgr.accelerationTimeStepD),
+                                                      FuseXsph ? mR3CAST(m_data_mgr.vel_XSPH_D) : nullptr, m_errflagD);
 
     if (m_check_errors)
         gpuCheckErrorFlag(m_errflagD, "CrmCalcRHS_D");
