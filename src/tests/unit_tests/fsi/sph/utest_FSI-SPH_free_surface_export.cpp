@@ -212,7 +212,7 @@ void TestActiveDomainCRM(bool cylinder) {
     sph_params.num_bce_layers = 3;
     sph_params.initial_spacing = spacing;
     sph_params.d0_multiplier = 1.2;
-    sph_params.shifting_method = ShiftingMethod::PPST_XSPH;
+    sph_params.shifting_method = cylinder ? ShiftingMethod::XSPH : ShiftingMethod::PPST_XSPH;
     sph_params.viscosity_method = ViscosityMethod::ARTIFICIAL_BILATERAL;
     sph_params.free_surface_threshold = free_surface_threshold;
     fsi.SetSPHParameters(sph_params);
@@ -239,16 +239,17 @@ void TestActiveDomainCRM(bool cylinder) {
     fsi.Initialize();
 
     for (int step = 0; step < num_steps; step++) {
-        if (cylinder && step < 2)
-            sysSPH->SuspendActiveDomains(step == 0);
+        if (cylinder && (step == 1 || step == 2))
+            sysSPH->SuspendActiveDomains(step == 1);
         if (cylinder && step == num_steps / 2) {
             // Move beyond the original footprint. Old flags must disappear and new soil must wake up.
             body->SetPos(body->GetPos() + ChVector3d(0.16, 0, 0));
         }
         fsi.DoStepDynamics(dt);
-        if (cylinder && step < 2) {
+        if (cylinder && step < 3) {
             size_t total = sysSPH->GetNumFluidMarkers() + sysSPH->GetNumBoundaryMarkers() + sysSPH->GetNumRigidBodyMarkers();
-            Check("cylinder follows active domain suspension", step == 0 ? sysSPH->GetNumProximityMarkers() == total : sysSPH->GetNumProximityMarkers() < total);
+            size_t count = sysSPH->GetNumProximityMarkers();
+            Check("cylinder follows active domain suspension", step == 1 ? count == total : count > 0 && count < total);
         }
     }
 
