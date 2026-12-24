@@ -12,11 +12,17 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Bounded CPU memory for CRM terrain · [PR #3](https://github.com/Huzaifg/chrono/pull/3)
+
+- `host_cache_bytes` limits compressed soil data in RAM to 128 MiB by default. Set it to zero to send all changed tiles to disk.
+- Older tiles move to temporary files in `cache_directory`. Use a disk-backed directory with room for the disturbed terrain.
+- The window prefetches tiles on the return trip and restores the full particle state without quantization.
+
 ### Streaming terrain for long rover drives · [PR #2](https://github.com/Huzaifg/chrono/pull/2)
 
 - `ConstructStreamingPatch` keeps a fixed number of tiles around the rover, so longer routes need no extra GPU memory.
 - Local coordinates preserve small displacements in single precision (FP32) far from the world origin.
-- A CPU cache restores deformation and stress on return visits. It grows with the number of changed tiles outside the window.
+- The window generates untouched soil on demand and preserves wheel tracks when the rover returns.
 
 ### Moving active domains for wheels · [PR #1](https://github.com/Huzaifg/chrono/pull/1)
 
