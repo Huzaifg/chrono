@@ -233,7 +233,7 @@ void SaveFileCRM(const std::string& filename,
             break;
     }
 
-    for (size_t i = start_index; i < end_index; i++) {
+    for (int i = start_index; i < end_index; ++i) {
         Real4 p = pos[i];
         Real3 v = vel[i];
         Real3 a = mR3(acc[i]);
@@ -263,6 +263,14 @@ void SaveFileCRM(const std::string& filename,
     }
 }
 
+// Optional marker groups are omitted from the reference array.
+static int4 FindMarkerGroup(const thrust::host_vector<int4>& groups, MarkerType type) {
+    for (const auto& group : groups)
+        if (GetMarkerType(group.z) == type)
+            return group;
+    return {};
+}
+
 // Worker function to output CRM files at current frame.
 void SaveAllCRM(const std::string& dir,
                 int frame,
@@ -278,51 +286,26 @@ void SaveAllCRM(const std::string& dir,
                 const thrust::host_vector<Real3>& pcEvSv,
                 const thrust::host_vector<int4>& referenceArray,
                 const thrust::host_vector<int4>& referenceArrayFEA) {
-    bool haveHelper = referenceArray[0].z == -3;
-    bool haveGhost = referenceArray[0].z == -2 || (referenceArray.size() > 1 && referenceArray[1].z == -2);
+    auto save = [&](const char* name, int begin, int end) {
+        if (begin == end)
+            return;
+        auto filename = dir + "/" + name + std::to_string(frame) + ".csv";
+        SaveFileCRM(filename, level, origin, pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv, begin, end);
+    };
 
-    // Save helper and ghost particles to files
-    if (haveHelper || haveGhost) {
-        std::string filename = dir + "/others" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level, origin,                                          //
-                    pos, vel, acc, rhoPresMu, tau_normal, tau_shear,                 //
-                    pcEvSv,                                                          //
-                    referenceArray[0].x, referenceArray[haveHelper + haveGhost].y);  //
+    const auto fluid = FindMarkerGroup(referenceArray, MarkerType::SPH_PARTICLE);
+    save("others", 0, fluid.x);  // helpers and ghosts precede the fluid
+    save("fluid", fluid.x, fluid.y);
+
+    if (frame == 0 || streaming) {
+        const auto walls = FindMarkerGroup(referenceArray, MarkerType::BCE_WALL);
+        save("boundary", walls.x, walls.y);
     }
 
-    // Save fluid/granular SPH particles to files
-    {
-        std::string filename = dir + "/fluid" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level, origin,                                                             //
-                    pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv,                            //
-                    referenceArray[haveHelper + haveGhost].x, referenceArray[haveHelper + haveGhost].y  //
-        );
-    }
-
-    // The bottom of a streaming bed moves with the window.
-    size_t boundary = haveHelper + haveGhost + 1;
-    if ((frame == 0 || streaming) && boundary < referenceArray.size() && referenceArray[boundary].z == 0) {
-        std::string filename = dir + "/boundary" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level, origin, pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv, referenceArray[boundary].x, referenceArray[boundary].y);
-    }
-
-    // Save rigid BCE particles to files
-    int refSize = (int)referenceArray.size();
-    if (refSize > haveHelper + haveGhost + 2 && referenceArray[2].z == 1) {
-        std::string filename = dir + "/rigidBCE" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level, origin,                                                        //
-                    pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv,                       //
-                    referenceArray[haveHelper + haveGhost + 2].x, referenceArray[refSize - 1].y);  //
-    }
-
-    // Save flexible BCE particles to files
-    int refSize_fea = (int)referenceArrayFEA.size();
-    if (refSize_fea > 0) {
-        std::string filename = dir + "/flexBCE" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level, origin,                                                  //
-                    pos, vel, acc, rhoPresMu, tau_normal, tau_shear,                         //
-                    pcEvSv, referenceArrayFEA[0].x, referenceArrayFEA[refSize_fea - 1].y);  //
-    }
+    const auto rigid = FindMarkerGroup(referenceArray, MarkerType::BCE_RIGID);
+    save("rigidBCE", rigid.x, rigid.y);
+    if (!referenceArrayFEA.empty())
+        save("flexBCE", referenceArrayFEA.front().x, referenceArrayFEA.back().y);
 }
 
 void saveParticleDataCRM(const std::string& dir, OutputLevel level, FsiDataManager& data_mgr) {
@@ -542,15 +525,13 @@ void writeParticleFileCSV(const std::string& outfilename,
     thrust::host_vector<Real4> rhoPresMuH = rhoPresMuD;
     double eps = 1e-20;
 
-    bool haveHelper = (referenceArray[0].z == -3) ? true : false;
-    bool haveGhost = (referenceArray[0].z == -2 || referenceArray[1].z == -2) ? true : false;
-
+    const auto fluid = FindMarkerGroup(referenceArray, MarkerType::SPH_PARTICLE);
     std::ofstream ofile;
     ofile.open(outfilename);
     std::stringstream ss;
     ss << "x,y,z,v_x,v_y,v_z,|U|,rho,pressure\n";
 
-    for (size_t i = referenceArray[haveHelper + haveGhost].x; i < referenceArray[haveHelper + haveGhost].y; i++) {
+    for (int i = fluid.x; i < fluid.y; ++i) {
         Real4 rP = rhoPresMuH[i];
         if (rP.w != -1)
             continue;
@@ -575,28 +556,15 @@ void writeParticleFileJSON(const std::string& filename, FsiDataManager& data_mgr
 void writeParticleFileJSON(const std::string& outfilename, thrust::device_vector<Real4>& posRadD, thrust::host_vector<int4>& referenceArray, const ChVector3d& origin) {
     thrust::host_vector<Real4> posRadH = posRadD;
 
-    bool haveHelper = (referenceArray[0].z == -3) ? true : false;
-    bool haveGhost = (referenceArray[0].z == -2 || referenceArray[1].z == -2) ? true : false;
-
-    std::ofstream ofile;
-    ofile.open(outfilename);
-    std::stringstream ss;
-
-    ss << "[\n";
-    size_t i;
-    for (i = referenceArray[haveHelper + haveGhost].x; i < referenceArray[haveHelper + haveGhost].y - 1; i++) {
-        Real4 pos = posRadH[i];
-        WritePosition(ss << "[", pos, origin) << "],\n";
+    const auto fluid = FindMarkerGroup(referenceArray, MarkerType::SPH_PARTICLE);
+    std::ofstream ofile(outfilename);
+    ofile << "[\n";
+    for (int i = fluid.x; i < fluid.y; ++i) {
+        if (i != fluid.x)
+            ofile << ",\n";
+        WritePosition(ofile << "[", posRadH[i], origin) << "]";
     }
-    {
-        i = referenceArray[haveHelper + haveGhost].y - 1;
-        Real4 pos = posRadH[i];
-        WritePosition(ss << "[", pos, origin) << "]\n";
-    }
-    ss << "]\n";
-
-    ofile << ss.str();
-    ofile.close();
+    ofile << "\n]\n";
 }
 
 }  // end namespace sph

@@ -248,7 +248,7 @@ void TestActiveDomainCRM(bool cylinder) {
         fsi.DoStepDynamics(dt);
         if (cylinder && step < 3) {
             size_t total = sysSPH->GetNumFluidMarkers() + sysSPH->GetNumBoundaryMarkers() + sysSPH->GetNumRigidBodyMarkers();
-            size_t count = sysSPH->GetNumProximityMarkers();
+            size_t count = sysSPH->GetNumExtendedMarkers();
             Check("cylinder follows active domain suspension", step == 1 ? count == total : count > 0 && count < total);
         }
     }
