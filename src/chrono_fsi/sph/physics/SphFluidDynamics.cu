@@ -186,9 +186,31 @@ __device__ int32_t inAABB(const Real3& pos, const Real3& min, const Real3& max) 
     return 0;
 }
 
-// Check if the specified point is within any object AABB (active=1) and within any extended object AABB (ext_active=1).
-// An inverted AABB does not change activity.
+__device__ bool checkBoxesD(const Real3& pos, const ActiveDomain* boxes, uint begin, uint end, bool& has_box, int32_t& active, int32_t& ext_active) {
+    for (uint i = begin; i < end; ++i) {
+        const auto& box = boxes[i];
+        if (box.inverted)
+            continue;
+        has_box = true;
+        // Keep the same nearest periodic image as the neighbor search, including boxes crossing a seam.
+        Real3 image = pos;
+        if (paramsD.x_periodic || paramsD.y_periodic || paramsD.z_periodic) {
+            Real3 center = (box.a_min + box.a_max) * Real(0.5);
+            image.x += MinimumImageShift(center.x - pos.x, paramsD.x_periodic ? paramsD.boxDims.x : Real(0));
+            image.y += MinimumImageShift(center.y - pos.y, paramsD.y_periodic ? paramsD.boxDims.y : Real(0));
+            image.z += MinimumImageShift(center.z - pos.z, paramsD.z_periodic ? paramsD.boxDims.z : Real(0));
+        }
+        active |= inAABB(image, box.a_min, box.a_max);
+        ext_active |= inAABB(image, box.e_min, box.e_max);
+        if (active && ext_active)
+            return true;
+    }
+    return false;
+}
+
 __device__ void checkActivityD(const Real3& pos,
+                               uint world,
+                               bool has_cylinder,
                                const ActiveDomain* __restrict__ ad_body_D,
                                const ActiveDomain* __restrict__ ad_node1D_D,
                                const ActiveDomain* __restrict__ ad_node2D_D,
@@ -196,37 +218,29 @@ __device__ void checkActivityD(const Real3& pos,
                                int32_t& ext_active) {
     active = 0;
     ext_active = 0;
+    bool has_box = false;
+    const auto& layout = countersD.worlds;
+    if (checkBoxesD(pos, ad_body_D, layout.FirstBody(world), layout.FirstBody(world + 1), has_box, active, ext_active))
+        return;
 
-    for (uint ib = 0; ib < countersD.numFsiBodies; ib++) {
-        if (ad_body_D[ib].inverted)
-            continue;
-        active |= inAABB(pos, ad_body_D[ib].a_min, ad_body_D[ib].a_max);
-        ext_active |= inAABB(pos, ad_body_D[ib].e_min, ad_body_D[ib].e_max);
-        if (active == 1 && ext_active == 1)
+    if (countersD.numFsiNodes1D || countersD.numFsiNodes2D) {
+        const auto* ends = layout.ends;
+        const auto begin = ends && world ? ends[world - 1] : SphWorldEnd{};
+        const uint end1D = ends ? ends[world].nodes1D : countersD.numFsiNodes1D;
+        const uint end2D = ends ? ends[world].nodes2D : countersD.numFsiNodes2D;
+        if (checkBoxesD(pos, ad_node1D_D, begin.nodes1D, end1D, has_box, active, ext_active))
             return;
+        checkBoxesD(pos, ad_node2D_D, begin.nodes2D, end2D, has_box, active, ext_active);
     }
 
-    for (uint ib = 0; ib < countersD.numFsiNodes1D; ib++) {
-        if (ad_node1D_D[ib].inverted)
-            continue;
-        active |= inAABB(pos, ad_node1D_D[ib].a_min, ad_node1D_D[ib].a_max);
-        ext_active |= inAABB(pos, ad_node1D_D[ib].e_min, ad_node1D_D[ib].e_max);
-        if (active == 1 && ext_active == 1)
-            return;
-    }
-
-    for (uint ib = 0; ib < countersD.numFsiNodes2D; ib++) {
-        if (ad_node2D_D[ib].inverted)
-            continue;
-        active |= inAABB(pos, ad_node2D_D[ib].a_min, ad_node2D_D[ib].a_max);
-        ext_active |= inAABB(pos, ad_node2D_D[ib].e_min, ad_node2D_D[ib].e_max);
-        if (active == 1 && ext_active == 1)
-            return;
-    }
+    // A different world may have enabled active domains for the solver.
+    if (layout.count > 1 && !has_box && !has_cylinder)
+        active = ext_active = 1;
 }
 
 __global__ void UpdateActivityD(const Real4* posRadD,
                                 Real3* velMasD,
+                                const uint* rigid_body_ids,
                                 const Real3* pos_bodies_D,
                                 Real active_radius,
                                 bool has_ad,
@@ -248,12 +262,18 @@ __global__ void UpdateActivityD(const Real4* posRadD,
     int32_t active = 1;
     int32_t extended = 1;
     if ((has_ad || active_radius > 0) && !IsBceSolidMarker(rhoPreMuD[index].w)) {
-        active = extended = 0;
+        const auto& layout = countersD.worlds;
+        const uint world = layout.WorldOf(index, rigid_body_ids);
+        const uint first = layout.FirstBody(world);
+        const uint last = layout.FirstBody(world + 1);
+        const bool has_cylinder = active_radius > 0 && first < last;
         if (has_ad)
-            checkActivityD(pos, ad_body_D, ad_node1D_D, ad_node2D_D, active, extended);
-        if (active_radius > 0 && !active) {
+            checkActivityD(pos, world, has_cylinder, ad_body_D, ad_node1D_D, ad_node2D_D, active, extended);
+        else if (has_cylinder)
+            active = extended = 0;
+        if (has_cylinder && !active) {
             const Real outer = active_radius + 2 * paramsD.h_multiplier * paramsD.h;
-            for (uint i = 0; i < countersD.numFsiBodies && !active; ++i) {
+            for (uint i = first; i < last && !active; ++i) {
                 Real dx = pos.x - pos_bodies_D[i].x;
                 Real dy = pos.y - pos_bodies_D[i].y;
                 dx -= MinimumImageShift(dx, paramsD.x_periodic ? paramsD.boxDims.x : Real(0));
@@ -272,12 +292,13 @@ __global__ void UpdateActivityD(const Real4* posRadD,
     if (IsFluidParticle(rhoPreMuD[index].w)) {
         const Real3 lo = paramsD.worldOrigin;
         const Real3 hi = lo + paramsD.boxDims;
-        if ((!paramsD.x_periodic && (pos.x < lo.x || pos.x > hi.x)) ||
+        const bool invalid = !IsFinite(pos);
+        if (invalid || (!paramsD.x_periodic && (pos.x < lo.x || pos.x > hi.x)) ||
             (!paramsD.y_periodic && (pos.y < lo.y || pos.y > hi.y)) ||
             (!paramsD.z_periodic && (pos.z < lo.z || pos.z > hi.z))) {
             activityIdentifierD[index] = -1;
             // Keep large excursions visible to calcHashD so it reports them before sorting.
-            extendedActivityIdD[index] = OutsideDomainGuard(pos);
+            extendedActivityIdD[index] = invalid || OutsideFluidGuard(pos);
             velMasD[index] = mR3(0.0);
         }
     }
@@ -290,6 +311,7 @@ void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkers
     const Real radius = ad_suspended ? Real(0) : m_data_mgr.active_radius;
     UpdateActivityD<<<numBlocks, numThreads>>>(                                                                          //
         mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD),                                                    //
+        thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()),                                                  //
         mR3CAST(m_data_mgr.fsiBodyState_D->pos), radius, m_data_mgr.has_ad && !ad_suspended,                             //
         thrust::raw_pointer_cast(m_data_mgr.ad_body_D.data()),                                                           //
         thrust::raw_pointer_cast(m_data_mgr.ad_node1D_D.data()),                                                         //
