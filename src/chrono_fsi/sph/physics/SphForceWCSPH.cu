@@ -1195,6 +1195,7 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
                              Real* __restrict__ sortedPosDivergence,
                              Real* __restrict__ courantViscousTimeStepD,
                              Real* __restrict__ accelerationTimeStepD,
+                             const int32_t* __restrict__ activity,
                              Real3* __restrict__ xsph,
                              volatile bool* error_flag) {
     uint id = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1204,6 +1205,9 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
     uint index = id;
 
     if constexpr (FuseXsph) {
+        // Frozen soil supplies state to its neighbors, but the integrator discards its own derivatives.
+        if (activity && activity[index] == 0 && IsFluidParticle(sortedRhoPreMu[index].w))
+            return;
         if (!IsFluidParticle(sortedRhoPreMu[index].w))
             xsph[index] = mR3(0);
     }
@@ -1399,6 +1403,7 @@ void SphForceWCSPH::CrmCalcRHS(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD
                                                       U1CAST(m_data_mgr.neighborList), numActive, mR4CAST(m_data_mgr.derivVelRhoD), mR3CAST(m_data_mgr.derivTauXxYyZzD),
                                                       mR3CAST(m_data_mgr.derivTauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD), U1CAST(m_data_mgr.freeSurfaceIdD),
                                                       R1CAST(m_data_mgr.posDivergenceD), R1CAST(m_data_mgr.courantViscousTimeStepD), R1CAST(m_data_mgr.accelerationTimeStepD),
+                                                      m_data_mgr.active_radius > 0 ? INT_32CAST(m_data_mgr.activityIdentifierSortedD) : nullptr,
                                                       FuseXsph ? mR3CAST(m_data_mgr.vel_XSPH_D) : nullptr, m_errflagD);
 
     if (m_check_errors)

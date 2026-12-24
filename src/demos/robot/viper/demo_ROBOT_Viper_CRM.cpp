@@ -12,9 +12,14 @@
 // Author: Radu Serban
 // =============================================================================
 //
-// Viper rover on CRM terrain (initialized from heightmap image)
+// Viper rover on CRM terrain (initialized from heightmap image).
+// Use --active-radius <meters> for moving wheel columns, or 0 for the full bed. The default uses wheel boxes.
 //
 // =============================================================================
+
+#include <cmath>
+#include <cstdlib>
+#include <string>
 
 #include "chrono/physics/ChSystemNSC.h"
 #include "chrono/physics/ChSystemSMC.h"
@@ -68,7 +73,16 @@ int main(int argc, char* argv[]) {
 
     double tend = 30;
     double step_size = 5e-4;
-    ChVector3d active_box_dim(0.6, 0.6, 0.6);
+    double active_radius = 0;
+    if (argc > 1) {
+        char* end = nullptr;
+        if (argc == 3 && std::string(argv[1]) == "--active-radius")
+            active_radius = std::strtod(argv[2], &end);
+        if (!end || end == argv[2] || *end || !std::isfinite(active_radius) || active_radius < 0) {
+            std::cerr << "Usage: " << argv[0] << " [--active-radius meters]" << std::endl;
+            return 1;
+        }
+    }
 
     bool render = true;       // use run-time visualization
     double render_fps = 200;  // rendering FPS
@@ -155,7 +169,10 @@ int main(int argc, char* argv[]) {
         terrain.AddRigidBody(wheel_body, geometry, false);
     }
 
-    terrain.SetActiveDomain(active_box_dim);
+    if (argc == 1)
+        terrain.SetActiveDomain(ChVector3d(0.6, 0.6, 0.6));
+    else
+        terrain.SetActiveDomainCylinder(active_radius);
 
     // Construct the terrain
     cout << "Create terrain..." << endl;

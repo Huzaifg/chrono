@@ -228,8 +228,7 @@ __device__ void checkActivityD(const Real3& pos,
 __global__ void UpdateActivityD(const Real4* posRadD,
                                 Real3* velMasD,
                                 const Real3* pos_bodies_D,
-                                const Real3* pos_nodes1D_D,
-                                const Real3* pos_nodes2D_D,
+                                Real active_radius,
                                 bool has_ad,
                                 const ActiveDomain* __restrict__ ad_body_D,
                                 const ActiveDomain* __restrict__ ad_node1D_D,
@@ -245,17 +244,31 @@ __global__ void UpdateActivityD(const Real4* posRadD,
     // Particle position
     Real3 pos = mR3(posRadD[index]);
 
-    // Set particle activity: a particle is active if it is within the active AABB of a body or mesh node
-    // All particles are considered active if active domains are not used (e.g., during a settling phase).
-    // Solid BCE markers (on rigid bodies and FEA meshes) are always active: the BCE state updates and the force
-    // reductions access every solid marker through the sorted arrays, which contain only the active markers.
-    activityIdentifierD[index] = 1;
-    extendedActivityIdD[index] = 1;
-    if (has_ad && !IsBceSolidMarker(rhoPreMuD[index].w)) {
-        checkActivityD(pos, ad_body_D, ad_node1D_D, ad_node2D_D, activityIdentifierD[index], extendedActivityIdD[index]);
-        if (activityIdentifierD[index] == 0)
+    // Use the union of boxes and moving XY footprints. Solid BCE markers must stay in the sorted arrays
+    // for rigid and flexible force reductions, even outside all active domains.
+    int32_t active = 1;
+    int32_t extended = 1;
+    if ((has_ad || active_radius > 0) && !IsBceSolidMarker(rhoPreMuD[index].w)) {
+        active = extended = 0;
+        if (has_ad)
+            checkActivityD(pos, ad_body_D, ad_node1D_D, ad_node2D_D, active, extended);
+        if (active_radius > 0 && !active) {
+            const Real outer = active_radius + 2 * paramsD.h_multiplier * paramsD.h;
+            for (uint i = 0; i < countersD.numFsiBodies && !active; ++i) {
+                Real dx = pos.x - pos_bodies_D[i].x;
+                Real dy = pos.y - pos_bodies_D[i].y;
+                dx -= MinimumImageShift(dx, paramsD.x_periodic ? paramsD.boxDims.x : Real(0));
+                dy -= MinimumImageShift(dy, paramsD.y_periodic ? paramsD.boxDims.y : Real(0));
+                Real dist2 = dx * dx + dy * dy;
+                active = dist2 <= active_radius * active_radius;
+                extended |= dist2 <= outer * outer;
+            }
+        }
+        if (!active)
             velMasD[index] = mR3(0.0);
     }
+    activityIdentifierD[index] = active;
+    extendedActivityIdD[index] = extended;
 
     // Check if the particle is outside the zombie domain
     Real3 domainDims = paramsD.boxDims;
@@ -296,10 +309,10 @@ void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkers
     uint numBlocks, numThreads;
     computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 1024, numBlocks, numThreads);
 
-    UpdateActivityD<<<numBlocks, numThreads>>>(                                                                                         //
-        mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD),                                                                   //
-        mR3CAST(m_data_mgr.fsiBodyState_D->pos), mR3CAST(m_data_mgr.fsiMesh1DState_D->pos), mR3CAST(m_data_mgr.fsiMesh2DState_D->pos),  //
-        m_data_mgr.has_ad && !ad_suspended,
+    const Real radius = ad_suspended ? Real(0) : m_data_mgr.active_radius;
+    UpdateActivityD<<<numBlocks, numThreads>>>(                                                                          //
+        mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD),                                                    //
+        mR3CAST(m_data_mgr.fsiBodyState_D->pos), radius, m_data_mgr.has_ad && !ad_suspended,                             //
         thrust::raw_pointer_cast(m_data_mgr.ad_body_D.data()),                                                           //
         thrust::raw_pointer_cast(m_data_mgr.ad_node1D_D.data()),                                                         //
         thrust::raw_pointer_cast(m_data_mgr.ad_node2D_D.data()),                                                         //
@@ -338,7 +351,8 @@ bool SphFluidDynamics::CheckActivityArrayResize() {
 
     countersH->numExtendedParticles = lastPrefixVal + lastFlag;
 
-    return countersH->numExtendedParticles < countersH->numAllMarkers;
+    // A moving footprint can grow back to the full domain after a partial step.
+    return countersH->numExtendedParticles != m_data_mgr.sortedSphMarkers2_D->posRadD.size();
 }
 
 // -----------------------------------------------------------------------------

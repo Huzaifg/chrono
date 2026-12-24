@@ -20,6 +20,7 @@
 ////#define DEBUG_LOG
 
 #include <algorithm>
+#include <stdexcept>
 
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -181,6 +182,7 @@ void ProximityDataD::resize(size_t s) {
 
 FsiDataManager::FsiDataManager(std::shared_ptr<ChFsiParamsSPH> params) : paramsH(params), has_ad(false) {
     countersH = chrono_types::make_shared<Counters>();
+    countersH->numExtendedParticles = 0;
 
     sphMarkers_D = chrono_types::make_shared<SphMarkerDataD>();
     sortedSphMarkers1_D = chrono_types::make_shared<SphMarkerDataD>();
@@ -572,6 +574,8 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
     // (inflated by an envelope based on the SPH kernel length), and set the boolean flag indicating whether
     // an AABB is valid or inverted.
 
+    if (active_radius > 0 && (paramsH->physics_problem != PhysicsProblem::CRM || num_fsi_bodies == 0))
+        throw std::invalid_argument("Active cylinders require CRM with at least one rigid FSI body.");
     has_ad = ad_defined;
 
     if (has_ad) {

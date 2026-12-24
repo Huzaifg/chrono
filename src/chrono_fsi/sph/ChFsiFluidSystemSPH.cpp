@@ -21,6 +21,7 @@
 #include <cmath>
 #include <algorithm>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 #include "chrono/core/ChTypes.h"
@@ -282,6 +283,13 @@ void ChFsiFluidSystemSPH::SetActiveDomain(const ChVector3d& box_dim) {
     m_use_default_ad = true;
     m_ad_default.min = -0.5 * box_dim;
     m_ad_default.max = +0.5 * box_dim;
+}
+
+void ChFsiFluidSystemSPH::SetActiveDomainCylinder(double radius) {
+    ChAssertAlways(!m_is_initialized);
+    if (!std::isfinite(radius) || radius < 0 || radius > Real_max || (radius > 0 && Real(radius) == 0))
+        throw std::invalid_argument("Active cylinder radius must be finite, nonnegative and representable.");
+    m_data_mgr->active_radius = Real(radius);
 }
 
 void ChFsiFluidSystemSPH::SetFreeFlowDuration(double duration) {
@@ -1791,7 +1799,7 @@ void ChFsiFluidSystemSPH::Initialize(const std::vector<FsiBodyState>& body_state
     m_fluid_dynamics->Initialize();
 
     // If active domains are not used then don't overly resize the arrays
-    if (!m_use_ad) {
+    if (!m_use_ad && m_data_mgr->active_radius == 0) {
         m_data_mgr->SetGrowthFactor(1.0f);
     }
 
@@ -1986,7 +1994,7 @@ void ChFsiFluidSystemSPH::Initialize(const std::vector<FsiBodyState>& body_state
     }
 
     // If active domains are not used then don't overly resize the arrays
-    if (!m_use_ad)
+    if (!m_use_ad && m_data_mgr->active_radius == 0)
         m_data_mgr->SetGrowthFactor(1.0f);
 
     // Initialize the data manager: set reference arrays and counters, cache solid active domains, and resize simulation arrays.
@@ -3178,6 +3186,10 @@ bool ChFsiFluidSystemSPH::GetUseVariableTimeStep() const {
 
 size_t ChFsiFluidSystemSPH::GetNumFluidMarkers() const {
     return m_data_mgr->countersH->numFluidMarkers;
+}
+
+size_t ChFsiFluidSystemSPH::GetNumProximityMarkers() const {
+    return m_data_mgr->countersH->numExtendedParticles;
 }
 
 size_t ChFsiFluidSystemSPH::GetNumRigidBodyMarkers() const {

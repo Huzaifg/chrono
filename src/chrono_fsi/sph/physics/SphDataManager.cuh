@@ -387,7 +387,8 @@ struct FsiDataManager {
     thrust::device_vector<int3> flex2D_Nodes_D;  ///< node indices for each 2-D flex face (device)
 
     // FSI solid activity domains
-    bool has_ad;                                      ///< use solid active domains
+    Real active_radius = 0;                           ///< rigid-body cylinder radius (zero disables)
+    bool has_ad;                                      ///< use active boxes
     thrust::host_vector<ActiveDomain> ad_body_H;      ///< body active domains (on host, expressed in body frames)
     thrust::device_vector<ActiveDomain> ad_body_D;    ///< body active domains (on device, expressed in absolute frame)
     thrust::host_vector<ActiveDomain> ad_node1D_H;    ///< 1-D mesh node active domains (on host, expressed in node frames)

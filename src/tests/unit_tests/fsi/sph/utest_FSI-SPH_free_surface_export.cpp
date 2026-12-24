@@ -177,7 +177,7 @@ void TestOpenTopBoxCFD() {
 // Scenario 2: CRM bed with a small active domain
 // -----------------------------------------------------------------------------
 
-void TestActiveDomainCRM() {
+void TestActiveDomainCRM(bool cylinder) {
     std::cout << "\nCRM bed with a small active domain" << std::endl;
 
     double spacing = 0.02;
@@ -228,16 +228,29 @@ void TestActiveDomainCRM() {
     sysMBS.AddBody(body);
     fsi.AddRigidBodySphere(body, ChVector3d(0, 0, 0), body_radius, false);
 
-    // Restrict the active domain to a small box around the sphere
-    fsi.SetActiveDomain(ChVector3d(ad_size, ad_size, ad_size));
+    if (cylinder)
+        fsi.SetActiveDomainCylinder(0.5 * ad_size);
+    else
+        fsi.SetActiveDomain(ChVector3d(ad_size, ad_size, ad_size));
 
     // Bed with an open top: the omitted Z_POS side is the free surface
     fsi.Construct(ChVector3d(L, L, H), ChVector3d(0, 0, 0), BoxSide::Z_NEG | BoxSide::X_NEG | BoxSide::X_POS | BoxSide::Y_NEG | BoxSide::Y_POS);
 
     fsi.Initialize();
 
-    for (int step = 0; step < num_steps; step++)
+    for (int step = 0; step < num_steps; step++) {
+        if (cylinder && step < 2)
+            sysSPH->SuspendActiveDomains(step == 0);
+        if (cylinder && step == num_steps / 2) {
+            // Move beyond the original footprint. Old flags must disappear and new soil must wake up.
+            body->SetPos(body->GetPos() + ChVector3d(0.16, 0, 0));
+        }
         fsi.DoStepDynamics(dt);
+        if (cylinder && step < 2) {
+            size_t total = sysSPH->GetNumFluidMarkers() + sysSPH->GetNumBoundaryMarkers() + sysSPH->GetNumRigidBodyMarkers();
+            Check("cylinder follows active domain suspension", step == 0 ? sysSPH->GetNumProximityMarkers() == total : sysSPH->GetNumProximityMarkers() < total);
+        }
+    }
 
     size_t num_sph = fsi.GetNumSPHParticles();
     auto pos = sysSPH->GetParticlePositions();
@@ -247,7 +260,6 @@ void TestActiveDomainCRM() {
     if (flags.size() != pos.size())
         return;
 
-    // The sphere barely moves over num_steps, but read its actual position rather than assuming
     ChVector3d bpos = body->GetPos();
     double half = 0.5 * ad_size;
 
@@ -275,7 +287,7 @@ void TestActiveDomainCRM() {
         double dx = std::abs(pos[i].x() - bpos.x()) - half;
         double dy = std::abs(pos[i].y() - bpos.y()) - half;
         double dz = std::abs(pos[i].z() - bpos.z()) - half;
-        double overshoot = std::max(dx, std::max(dy, dz));
+        double overshoot = cylinder ? std::hypot(pos[i].x() - bpos.x(), pos[i].y() - bpos.y()) - half : std::max(dx, std::max(dy, dz));
         if (overshoot > tol) {
             num_outside++;
             max_overshoot = std::max(max_overshoot, overshoot);
@@ -285,13 +297,13 @@ void TestActiveDomainCRM() {
     std::cout << "  SPH particles: " << num_sph << ", markers: " << flags.size() << std::endl;
     std::cout << "  active domain: half-extent " << half << " about (" << bpos.x() << ", " << bpos.y() << ", " << bpos.z() << ")" << std::endl;
     std::cout << "  flagged: " << num_flagged << " SPH particles, " << num_flagged_bce << " BCE markers" << std::endl;
-    std::cout << "  flagged outside the active AABB: " << num_outside << " (max overshoot " << max_overshoot << " m = " << (max_overshoot / spacing) << " spacings)" << std::endl;
+    std::cout << "  flagged outside the active domain: " << num_outside << " (max overshoot " << max_overshoot << " m = " << (max_overshoot / spacing) << " spacings)" << std::endl;
 
     // Guards against the checks below passing on an all-zero field
     Check("the free surface inside the active domain is flagged", num_flagged > 0);
 
     // The actual regression: particles in the extended halo must not be reported
-    Check("no flagged particle lies outside the active AABB", num_outside == 0);
+    Check("no flagged particle lies outside the active domain", num_outside == 0);
 
     // A flag on a BCE marker would mean the scatter or the marker-type filter is wrong
     Check("no BCE marker is flagged", num_flagged_bce == 0);
@@ -309,7 +321,8 @@ void TestActiveDomainCRM() {
 
 int main(int argc, char* argv[]) {
     TestOpenTopBoxCFD();
-    TestActiveDomainCRM();
+    TestActiveDomainCRM(false);
+    TestActiveDomainCRM(true);
 
     if (num_failures > 0) {
         std::cout << "\n" << num_failures << " failure(s)" << std::endl;
