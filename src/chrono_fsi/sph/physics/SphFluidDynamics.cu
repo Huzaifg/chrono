@@ -269,39 +269,18 @@ __global__ void UpdateActivityD(const Real4* posRadD,
     activityIdentifierD[index] = active;
     extendedActivityIdD[index] = extended;
 
-    // Check if the particle is outside the zombie domain
-    Real3 domainDims = paramsD.boxDims;
-    Real3 domainOrigin = paramsD.worldOrigin;
-    bool x_periodic = paramsD.x_periodic;
-    bool y_periodic = paramsD.y_periodic;
-    bool z_periodic = paramsD.z_periodic;
-
     if (IsFluidParticle(rhoPreMuD[index].w)) {
-        bool outside_domain = false;
-
-        // Check X boundaries - only inactivate if not periodic
-        if (!x_periodic && (pos.x < domainOrigin.x || pos.x > domainOrigin.x + domainDims.x)) {
-            outside_domain = true;
-        }
-
-        // Check Y boundaries - only inactivate if not periodic
-        if (!y_periodic && (pos.y < domainOrigin.y || pos.y > domainOrigin.y + domainDims.y)) {
-            outside_domain = true;
-        }
-
-        // Check Z boundaries - only inactivate if not periodic
-        if (!z_periodic && (pos.z < domainOrigin.z || pos.z > domainOrigin.z + domainDims.z)) {
-            outside_domain = true;
-        }
-
-        if (outside_domain) {
+        const Real3 lo = paramsD.worldOrigin;
+        const Real3 hi = lo + paramsD.boxDims;
+        if ((!paramsD.x_periodic && (pos.x < lo.x || pos.x > hi.x)) ||
+            (!paramsD.y_periodic && (pos.y < lo.y || pos.y > hi.y)) ||
+            (!paramsD.z_periodic && (pos.z < lo.z || pos.z > hi.z))) {
             activityIdentifierD[index] = -1;
-            extendedActivityIdD[index] = 0;
+            // Keep large excursions visible to calcHashD so it reports them before sorting.
+            extendedActivityIdD[index] = OutsideDomainGuard(pos);
             velMasD[index] = mR3(0.0);
         }
     }
-
-    return;
 }
 
 void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkersD, bool ad_suspended) {

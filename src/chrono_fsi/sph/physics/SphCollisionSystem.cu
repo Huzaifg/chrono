@@ -77,18 +77,8 @@ __global__ void calcHashD(uint* gridMarkerHashD,    // gridMarkerHash Store part
         return;
     }
 
-    // Check particle is inside the domain.
-    Real3 boxCorner = paramsD.worldOrigin - mR3(40 * paramsD.h);
-    if ((p.x < boxCorner.x || p.y < boxCorner.y || p.z < boxCorner.z) && IsFluidParticle(rhoPresMu[index].w)) {
-        printf("[calcHashD] index %u (%f %f %f) out of min boundary (%f %f %f)\n",  //
-               index, p.x, p.y, p.z, boxCorner.x, boxCorner.y, boxCorner.z);
-        *error_flag = true;
-        return;
-    }
-    boxCorner = paramsD.worldOrigin + paramsD.boxDims + mR3(40 * paramsD.h);
-    if ((p.x > boxCorner.x || p.y > boxCorner.y || p.z > boxCorner.z) && IsFluidParticle(rhoPresMu[index].w)) {
-        printf("[calcHashD] index %u (%f %f %f) out of max boundary (%f %f %f)\n",  //
-               index, p.x, p.y, p.z, boxCorner.x, boxCorner.y, boxCorner.z);
+    if (IsFluidParticle(rhoPresMu[index].w) && OutsideDomainGuard(p)) {
+        printf("[calcHashD] index %u (%f %f %f) is beyond the fluid domain guard\n", index, p.x, p.y, p.z);
         *error_flag = true;
         return;
     }
