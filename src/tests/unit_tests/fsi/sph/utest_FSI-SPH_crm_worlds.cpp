@@ -171,7 +171,7 @@ void ReadNodes(State& state, const Surface& surface) {
 
 #endif
 
-State Standalone(const ChFsiCrmBatch::Terrain& bed, const Case& c, int steps, bool periodic) {
+State Standalone(const ChFsiCrmBatch::Terrain& bed, const Case& c, int steps, bool periodic, double radius) {
     ChSystemSMC system;
     system.SetNumThreads(1);
     ChFsiFluidSystemSPH sph;
@@ -188,6 +188,7 @@ State Standalone(const ChFsiCrmBatch::Terrain& bed, const Case& c, int steps, bo
     if (c.kind == Rigid) {
         auto [body, geometry] = MakeProbe(system, c.x);
         fsi.AddRigidBody(body, geometry, false);
+        sph.SetActiveDomainCylinder(radius);
         if (!c.box.IsInverted())
             fsi.SetActiveDomainBody(0, c.box);
     }
@@ -231,11 +232,13 @@ double Compare(const std::vector<ChVector3d>& actual, size_t start, const std::v
     return max_error;
 }
 
-void CheckBatch(const std::vector<Case>& cases, const std::vector<State>& refs, std::shared_ptr<ChFsiCrmBatch::Terrain> bed, unsigned int count, int warmup, int steps) {
+void CheckBatch(const std::vector<Case>& cases, const std::vector<State>& refs, std::shared_ptr<ChFsiCrmBatch::Terrain> bed,
+                unsigned int count, int warmup, int steps, double radius = 0) {
     const bool benchmark = warmup > 0;
     ChFsiCrmBatch batch(count, ChContactMethod::SMC);
     auto& sph = batch.GetFluidSystemSPH();
     Configure(sph, !benchmark);
+    sph.SetActiveDomainCylinder(radius);
     batch.SetTerrain(bed);
     size_t extended = 0;
     for (unsigned int i = count; i > 0; --i) {
@@ -313,10 +316,15 @@ void Run(bool benchmark) {
     auto bed = Bed(!benchmark);
     std::vector<State> refs;
     for (const auto& c : cases)
-        refs.push_back(Standalone(*bed, c, warmup + steps, !benchmark));
+        refs.push_back(Standalone(*bed, c, warmup + steps, !benchmark, 0));
 
     if (!benchmark) {
         CheckBatch(cases, refs, bed, cases.size(), warmup, steps);
+        constexpr double radius = 0.065;
+        refs.clear();
+        for (const auto& c : cases)
+            refs.push_back(Standalone(*bed, c, steps, true, radius));
+        CheckBatch(cases, refs, bed, cases.size(), warmup, steps, radius);
         return;
     }
     std::cout << "worlds,ms_per_step,world_steps_per_s,buffer_bytes,mesh_markers,pos_m,vel_m_s,force_N,stress_Pa" << std::endl;

@@ -210,6 +210,7 @@ __device__ bool checkBoxesD(const Real3& pos, const ActiveDomain* boxes, uint be
 
 __device__ void checkActivityD(const Real3& pos,
                                uint world,
+                               bool has_cylinder,
                                const ActiveDomain* __restrict__ ad_body_D,
                                const ActiveDomain* __restrict__ ad_node1D_D,
                                const ActiveDomain* __restrict__ ad_node2D_D,
@@ -233,13 +234,15 @@ __device__ void checkActivityD(const Real3& pos,
     }
 
     // A different world may have enabled active domains for the solver.
-    if (layout.count > 1 && !has_box)
+    if (layout.count > 1 && !has_box && !has_cylinder)
         active = ext_active = 1;
 }
 
 __global__ void UpdateActivityD(const Real4* posRadD,
                                 Real3* velMasD,
                                 const uint* rigid_body_ids,
+                                const Real3* pos_bodies_D,
+                                Real active_radius,
                                 bool has_ad,
                                 const ActiveDomain* __restrict__ ad_body_D,
                                 const ActiveDomain* __restrict__ ad_node1D_D,
@@ -255,103 +258,83 @@ __global__ void UpdateActivityD(const Real4* posRadD,
     // Particle position
     Real3 pos = mR3(posRadD[index]);
 
-    // Set particle activity: a particle is active if it is within the active AABB of a body or mesh node
-    // All particles are considered active if active domains are not used (e.g., during a settling phase).
-    // Solid BCE markers (on rigid bodies and FEA meshes) are always active: the BCE state updates and the force
-    // reductions access every solid marker through the sorted arrays, which contain only the active markers.
-    activityIdentifierD[index] = 1;
-    extendedActivityIdD[index] = 1;
-    if (has_ad && !IsBceSolidMarker(rhoPreMuD[index].w)) {
-        const uint world = countersD.worlds.WorldOf(index, rigid_body_ids);
-        checkActivityD(pos, world, ad_body_D, ad_node1D_D, ad_node2D_D, activityIdentifierD[index], extendedActivityIdD[index]);
-        if (activityIdentifierD[index] == 0)
+    // Solid BCEs must remain in the sorted arrays for force reduction, even outside the active region.
+    int32_t active = 1;
+    int32_t extended = 1;
+    if ((has_ad || active_radius > 0) && !IsBceSolidMarker(rhoPreMuD[index].w)) {
+        const auto& layout = countersD.worlds;
+        const uint world = layout.WorldOf(index, rigid_body_ids);
+        const uint first = layout.FirstBody(world);
+        const uint last = layout.FirstBody(world + 1);
+        const bool has_cylinder = active_radius > 0 && first < last;
+        if (has_ad)
+            checkActivityD(pos, world, has_cylinder, ad_body_D, ad_node1D_D, ad_node2D_D, active, extended);
+        else if (has_cylinder)
+            active = extended = 0;
+        if (has_cylinder && !active) {
+            const Real outer = active_radius + 2 * paramsD.h_multiplier * paramsD.h;
+            for (uint i = first; i < last && !active; ++i) {
+                Real dx = pos.x - pos_bodies_D[i].x;
+                Real dy = pos.y - pos_bodies_D[i].y;
+                dx -= MinimumImageShift(dx, paramsD.x_periodic ? paramsD.boxDims.x : Real(0));
+                dy -= MinimumImageShift(dy, paramsD.y_periodic ? paramsD.boxDims.y : Real(0));
+                Real dist2 = dx * dx + dy * dy;
+                active = dist2 <= active_radius * active_radius;
+                extended |= dist2 <= outer * outer;
+            }
+        }
+        if (!active)
             velMasD[index] = mR3(0.0);
     }
-
-    // Check if the particle is outside the zombie domain
-    Real3 domainDims = paramsD.boxDims;
-    Real3 domainOrigin = paramsD.worldOrigin;
-    bool x_periodic = paramsD.x_periodic;
-    bool y_periodic = paramsD.y_periodic;
-    bool z_periodic = paramsD.z_periodic;
+    activityIdentifierD[index] = active;
+    extendedActivityIdD[index] = extended;
 
     if (IsFluidParticle(rhoPreMuD[index].w)) {
-        bool outside_domain = false;
-
-        // Check X boundaries - only inactivate if not periodic
-        if (!x_periodic && (pos.x < domainOrigin.x || pos.x > domainOrigin.x + domainDims.x)) {
-            outside_domain = true;
-        }
-
-        // Check Y boundaries - only inactivate if not periodic
-        if (!y_periodic && (pos.y < domainOrigin.y || pos.y > domainOrigin.y + domainDims.y)) {
-            outside_domain = true;
-        }
-
-        // Check Z boundaries - only inactivate if not periodic
-        if (!z_periodic && (pos.z < domainOrigin.z || pos.z > domainOrigin.z + domainDims.z)) {
-            outside_domain = true;
-        }
-
-        if (outside_domain) {
+        const Real3 lo = paramsD.worldOrigin;
+        const Real3 hi = lo + paramsD.boxDims;
+        const bool invalid = !IsFinite(pos);
+        if (invalid || (!paramsD.x_periodic && (pos.x < lo.x || pos.x > hi.x)) ||
+            (!paramsD.y_periodic && (pos.y < lo.y || pos.y > hi.y)) ||
+            (!paramsD.z_periodic && (pos.z < lo.z || pos.z > hi.z))) {
             activityIdentifierD[index] = -1;
-            // Ordinary outflow leaves the search. Keep an escaped particle in the list
-            // until calcHashD reports it, before any neighbor or force evaluation.
-            extendedActivityIdD[index] = OutsideFluidGuard(pos) ? 1 : -1;
+            // Keep large excursions visible to calcHashD so it reports them before sorting.
+            extendedActivityIdD[index] = invalid || OutsideFluidGuard(pos);
             velMasD[index] = mR3(0.0);
         }
     }
-
-    return;
 }
 
 void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkersD, bool ad_suspended) {
     uint numBlocks, numThreads;
-    computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 1024, numBlocks, numThreads);
+    // Leave register headroom for FP64 activity checks across CRM worlds.
+    computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 256, numBlocks, numThreads);
 
-    UpdateActivityD<<<numBlocks, numThreads>>>(                         //
-        mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD),   //
-        thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()),  //
-        m_data_mgr.has_ad && !ad_suspended,
+    const Real radius = ad_suspended ? Real(0) : m_data_mgr.active_radius;
+    UpdateActivityD<<<numBlocks, numThreads>>>(                                                                          //
+        mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD),                                                    //
+        thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()),                                                  //
+        mR3CAST(m_data_mgr.fsiBodyState_D->pos), radius, m_data_mgr.has_ad && !ad_suspended,                             //
         thrust::raw_pointer_cast(m_data_mgr.ad_body_D.data()),                                                           //
         thrust::raw_pointer_cast(m_data_mgr.ad_node1D_D.data()),                                                         //
         thrust::raw_pointer_cast(m_data_mgr.ad_node2D_D.data()),                                                         //
         INT_32CAST(m_data_mgr.activityIdentifierOriginalD), INT_32CAST(m_data_mgr.extendedActivityIdentifierOriginalD),  //
         mR4CAST(sphMarkersD->rhoPresMuD));
+    if (m_check_errors)
+        gpuCheckError();
 }
 
 // -----------------------------------------------------------------------------
 
-// Resize data based on the active particles
-// Custom functor for exclusive scan that treats -1 (zombie particles) the same as 0 (sleep particles)
-struct ActivityScanOp {
-    __host__ __device__ int operator()(const int& a, const int& b) const {
-        // Either operand may be an unscanned flag in a parallel reduction.
-        return (a > 0 ? a : 0) + (b > 0 ? b : 0);
-    }
-};
-
 bool SphFluidDynamics::CheckActivityArrayResize() {
-    auto& countersH = m_data_mgr.countersH;
+    auto& counters = *m_data_mgr.countersH;
+    const auto& flags = m_data_mgr.extendedActivityIdentifierOriginalD;
+    auto& offsets = m_data_mgr.prefixSumExtendedActivityIdD;
+    thrust::exclusive_scan(thrust::device, flags.begin(), flags.end(), offsets.begin(), 0u);
+    counters.numExtendedParticles = offsets.back();
 
-    // Exclusive scan for extended activity identifier using custom functor to handle -1 values
-    thrust::exclusive_scan(thrust::device,                                          // execution policy
-                           m_data_mgr.extendedActivityIdentifierOriginalD.begin(),  // in start
-                           m_data_mgr.extendedActivityIdentifierOriginalD.end(),    // in end
-                           m_data_mgr.prefixSumExtendedActivityIdD.begin(),         // out start
-                           0,                                                       // initial value
-                           ActivityScanOp());
-
-    // Copy the last element of prefixSumD to host and since we used exclusive scan, need to add the last flag
-    uint lastPrefixVal = m_data_mgr.prefixSumExtendedActivityIdD[countersH->numAllMarkers - 1];
-    int32_t lastFlagInt32;
-    gpuMemcpy(&lastFlagInt32, thrust::raw_pointer_cast(&m_data_mgr.extendedActivityIdentifierOriginalD[countersH->numAllMarkers - 1]), sizeof(int32_t), gpuMemcpyDeviceToHost);
-    uint lastFlag = (lastFlagInt32 > 0) ? 1 : 0;  // Only count positive values
-
-    countersH->numExtendedParticles = lastPrefixVal + lastFlag;
-
-    // A growing domain can reactivate the entire bed after a previously compacted step.
-    return countersH->numExtendedParticles < countersH->numAllMarkers || countersH->numExtendedParticles != m_data_mgr.sortedSphMarkers2_D->size();
+    // Keep periodic shrinking for partial beds and resize when the full bed becomes active again.
+    return counters.numExtendedParticles < counters.numAllMarkers ||
+           counters.numExtendedParticles != m_data_mgr.sortedSphMarkers2_D->posRadD.size();
 }
 
 // -----------------------------------------------------------------------------

@@ -165,6 +165,11 @@ class CH_FSI_API ChFsiProblemSPH {
     /// This setting is used only for CRM problems and ignored for CFD problems.
     void SetActiveDomain(const ChVector3d& box_dim);
 
+    /// Activate full-depth soil columns within radius (meters, XY) of any rigid FSI body.
+    /// Call before Initialize(). Cylinders follow translation and combine with any active boxes. Zero disables them.
+    /// Soil outside the footprint stops and retains its deformation. See ChFsiFluidSystemSPH::SetActiveDomainCylinder.
+    void SetActiveDomainCylinder(double radius) { m_sysSPH->SetActiveDomainCylinder(radius); }
+
     /// Register a callback for setting SPH particle initial properties.
     /// If no custom callback is used, the default ChFsiFluidSystemSPH::ParticlePropertiesCallback is used.
     void RegisterParticlePropertiesCallback(std::shared_ptr<ChFsiFluidSystemSPH::ParticlePropertiesCallback> callback) { m_props_cb = callback; }

@@ -214,11 +214,20 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     /// This setting is used only for CRM problems and ignored for CFD problems.
     void SetActiveDomain(const ChVector3d& box_dim);
 
+    /// Add a full-depth, world-Z active cylinder around each rigid FSI body's center (CRM only).
+    /// Set the radius in meters before initialization. The footprints follow translation, ignore wheel spin,
+    /// and combine by union with any active boxes. Choose a radius covering the entire disturbed zone and
+    /// check wheel loads against a larger radius. Outside, soil stops but keeps its deformation and stress.
+    /// The active set refreshes at proximity searches. A halo two kernel support radii wide supplies neighbors.
+    /// Each CRM world uses only its own bodies. Worlds without rigid bodies keep their box settings.
+    /// The full bed stays in memory at its original spacing. Zero disables cylinders (default).
+    void SetActiveDomainCylinder(double radius);
+
     /// Specify initial duration of CRM free flow (default: 0).
     /// During this interval, use of FSI solid active domains is disabled unconditionally so that all SPH particles are active
     /// regardless of their position relative to FSI solids. This setting can be used for simulations where the CRM "fluid" is
     /// flowing; e.g., in a dam-break or avalanche simulation, or during an initial settling phase for terramechanics simulations.
-    /// If no valid (not inverted) active domain AABB is defined, this setting has no effect (as all particles will be always active).
+    /// With no active boxes or cylinders, all particles remain active.
     void SetFreeFlowDuration(double duration);
 
     /// Suspend or resume the use of FSI solid active domains (default: not suspended).

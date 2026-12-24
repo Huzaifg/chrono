@@ -20,6 +20,7 @@
 ////#define DEBUG_LOG
 
 #include <algorithm>
+#include <stdexcept>
 
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
@@ -181,6 +182,7 @@ void ProximityDataD::resize(size_t s) {
 
 FsiDataManager::FsiDataManager(std::shared_ptr<ChFsiParamsSPH> params) : paramsH(params), has_ad(false) {
     countersH = chrono_types::make_shared<Counters>();
+    countersH->numExtendedParticles = 0;
 
     sphMarkers_D = chrono_types::make_shared<SphMarkerDataD>();
     sortedSphMarkers1_D = chrono_types::make_shared<SphMarkerDataD>();
@@ -412,8 +414,9 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
 
     // On first allocation or if we exceed current capacity, grow with buffer
     if (numExtended > m_max_extended_particles) {
-        // Add buffer for future growth
-        uint new_capacity = static_cast<uint>(numExtended * GROWTH_FACTOR);
+        // Never reserve more than the full bed, even during settling.
+        size_t target = static_cast<size_t>(double(numExtended) * GROWTH_FACTOR);
+        uint new_capacity = static_cast<uint>(std::min(countersH->numAllMarkers, target));
 
         // Reserve space in all arrays
         markersProximity_D->gridMarkerHashD.reserve(new_capacity);
@@ -493,6 +496,12 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
         vel_XSPH_D.shrink_to_fit();
         courantViscousTimeStepD.shrink_to_fit();
         accelerationTimeStepD.shrink_to_fit();
+        // The next search rebuilds the list. Release full-bed storage left over from settling.
+        if (neighborList.size() < neighborList.capacity() / 2) {
+            neighborList.clear();
+            neighborList.shrink_to_fit();
+        }
+
         // Update max particles to match new capacity
         m_max_extended_particles = (uint)markersProximity_D->gridMarkerHashD.capacity();
     }
@@ -512,6 +521,9 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
                                 const std::vector<ChAABB>& ad_node1D,
                                 const std::vector<ChAABB>& ad_node2D,
                                 NodeDirections node_directions_mode) {
+    if (active_radius > 0 && (paramsH->physics_problem != PhysicsProblem::CRM || num_fsi_bodies == 0))
+        throw std::invalid_argument("Active cylinders require CRM with at least one rigid FSI body.");
+
     const auto num_worlds = world_plan.ends.empty() ? 1u : static_cast<unsigned int>(world_plan.ends.size());
     if (num_worlds > 1) {
         if (paramsH->physics_problem != PhysicsProblem::CRM || paramsH->use_variable_time_step || paramsH->integration_scheme == IntegrationScheme::IMPLICIT_SPH)
@@ -581,8 +593,10 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
 
     activityIdentifierOriginalD.resize(num_all_markers, 1);
     activityIdentifierSortedD.resize(num_all_markers, 1);
-    extendedActivityIdentifierOriginalD.resize(num_all_markers, 1);
-    prefixSumExtendedActivityIdD.resize(num_all_markers, 1);
+
+    // The extra entry lets the exclusive scan return the total in its last slot.
+    extendedActivityIdentifierOriginalD.resize(num_all_markers + 1, 0);
+    prefixSumExtendedActivityIdD.resize(num_all_markers + 1);
     activeListD.resize(num_all_markers, 1);
 
     // Number of neighbors for the particle of given index
