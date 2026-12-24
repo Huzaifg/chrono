@@ -70,7 +70,7 @@ void Check(const std::string& name, bool cond) {
 }
 
 // Move the entire original bed out of the window and back without integrating during the trip.
-std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
+std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_only) {
     ChSystemSMC sys;
     // A non-binary pitch exposes cumulative drift if the global lattice uses FP32 spacing.
     const double dx = 0.02;
@@ -104,6 +104,8 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
     config.tiles_per_side = 5;
     config.layers = 6;
     config.max_height = dx;
+    if (disk_only)
+        config.host_cache_bytes = 0;
     config.height = [dx, origin](double x, double y) { return x - origin.x() < -0.2 || y - origin.y() > 0.2 ? dx : 0; };
     auto& window = fsi.ConstructStreamingPatch(config, body);
     size_t side = config.tiles_per_side * config.tile_cells;
@@ -128,6 +130,11 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
     for (int i : {1, 2, 3, 4, 5, 4, 3, 2, 1, 0}) {
         body->SetPos(start + ChVector3d(-i * dx * config.tile_cells, i * dx * config.tile_cells, 0));
         window.Synchronize(body->GetPos());
+        if (i == 5) {
+            auto cache = window.GetStats();
+            Check("evicted soil respects the RAM budget", cache.cached_bytes <= config.host_cache_bytes &&
+                  (disk_only ? cache.disk_tiles == cache.cached_tiles && cache.disk_bytes > 0 : cache.disk_tiles == 0 && cache.cached_bytes > 0));
+        }
         for (const auto& center : {sph->GetComputationalDomain().Center(), fsi.GetComputationalDomain().Center(), fsi.GetSPHBoundingBox().Center()}) {
             bounds_follow &= std::abs(center.x() - body->GetPos().x() + offset) < 1e-10 && std::abs(center.y() - body->GetPos().y() - offset) < 1e-10;
         }
@@ -135,13 +142,14 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
     Check("domain and soil bounds follow the tile center", bounds_follow);
     auto stats = window.GetStats();
     Check("streamed soil returns exactly after diagonal reversal", initial == snapshot() && stats.restored > 0 && stats.cached_tiles == 0);
+    Check("restored tiles release storage", stats.disk_restores == (disk_only ? stats.restored : 0) && stats.cached_bytes == 0 && stats.disk_bytes == 0);
     fsi.DoStepDynamics(1e-4);
     return sph->GetParticleVelocities(MarkerGroup::FLUID);
 }
 
 int main(int argc, char* argv[]) {
-    auto near_vel = TestStreamingPatch(VNULL);
-    auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0));
+    auto near_vel = TestStreamingPatch(VNULL, false);
+    auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0), true);
     Check("translation preserves the resumed soil velocity field", near_vel == far_vel);
     ChSystemSMC sysMBS;
     ChFsiProblemCartesian fsi(initial_spacing, &sysMBS);

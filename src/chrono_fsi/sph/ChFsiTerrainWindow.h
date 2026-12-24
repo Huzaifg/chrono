@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <string>
 
 #include "chrono/geometry/ChAABB.h"
 #include "chrono_fsi/ChApiFsi.h"
@@ -27,8 +28,8 @@ namespace sph {
 class ChFsiFluidSystemSPH;
 
 /// A square CRM bed following a rover in world XY. Tiles retain their material particles across boundaries.
-/// GPU storage is bounded by the window and transfer strips. The lossless host cache grows with the
-/// number of changed, nonresident tiles. Keep the window alive throughout the simulation.
+/// The GPU holds the window and transfer strips. Older changed tiles spill losslessly to temporary files.
+/// Only scratch storage grows with the route. Keep the window alive throughout the simulation.
 ///
 /// The solver uses a local frame. Supply world coordinates and use GetParticlePositions for double-precision output.
 /// Keep the rigid-body active cylinders enabled and allow room for two kernel supports and any overhang.
@@ -43,6 +44,9 @@ class CH_FSI_API ChFsiTerrainWindow {
         double max_height = 0;     ///< maximum surface elevation in meters
         double clearance = 1;      ///< vertical space above max_height for solids and displaced soil, in meters
         std::function<double(double, double)> height;  ///< deterministic surface z(x,y) in meters, flat zero by default
+        size_t host_cache_bytes = 128 * 1024 * 1024;  ///< RAM budget for compressed tiles, excluding transfer buffers. Zero spills all changed tiles.
+        /// Existing scratch directory on disk. Defaults to the system temp directory. Each window removes its own files on destruction.
+        std::string cache_directory;
     };
 
     struct Stats {
@@ -50,10 +54,13 @@ class CH_FSI_API ChFsiTerrainWindow {
         size_t generated = 0;         ///< fresh tiles installed after initialization
         size_t restored = 0;          ///< previously evicted tiles restored
         size_t prefetched = 0;        ///< incoming tiles staged ahead of a shift and used
-        size_t cached_tiles = 0;
-        size_t cached_bytes = 0;      ///< compressed payload in host memory
+        size_t cached_tiles = 0;      ///< changed tiles outside the window, including disk
+        size_t cached_bytes = 0;      ///< compressed payload retained in RAM
         size_t uploaded_bytes = 0;    ///< streamed height samples and returning particle states
         size_t downloaded_bytes = 0;  ///< evicted particle states
+        size_t disk_tiles = 0;        ///< cached tiles assigned to disk, including pending writes
+        size_t disk_bytes = 0;        ///< compressed payload assigned to disk
+        size_t disk_restores = 0;     ///< tiles reinstalled from disk
     };
 
     /// Create the bed and bottom on an empty CRM system before FSI initialization. Disable free flow and settling.
@@ -62,7 +69,7 @@ class CH_FSI_API ChFsiTerrainWindow {
     ~ChFsiTerrainWindow();
 
     /// Call before each coupled step with the rover position. Returns true on a shift.
-    /// Move at most one tile per axis per step.
+    /// Move at most one tile per axis per step. A shift waits for unfinished tile I/O. Storage failures throw.
     /// The ChFsiProblemCartesian::ConstructStreamingPatch wrapper calls this automatically.
     bool Synchronize(const ChVector3d& center);
 

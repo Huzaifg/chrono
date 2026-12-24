@@ -168,6 +168,8 @@ set(FSISPH_MATH_FILES
 source_group("math" FILES ${FSISPH_MATH_FILES})
 
 set(FSISPH_UTILS_FILES
+    utils/SphTerrainCache.h
+    utils/SphTerrainCache.cpp
     utils/SphUtilsDevice.cuh
     utils/SphUtilsDevice.cu
     utils/SphUtilsTypeConvert.cuh
