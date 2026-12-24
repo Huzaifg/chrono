@@ -25,6 +25,7 @@
 #include <string>
 
 #include "chrono/core/ChTypes.h"
+#include "chrono/physics/ChBodyAuxRef.h"
 
 #include "chrono/utils/ChUtils.h"
 #include "chrono/utils/ChUtilsCreators.h"
@@ -104,7 +105,7 @@ void ChFsiFluidSystemSPH::InitParams() {
     m_paramsH->shifting_method = ShiftingMethod::XSPH;
     m_paramsH->bc_type = {BCType::NONE, BCType::NONE, BCType::NONE};
 
-    m_paramsH->d0 = Real(0.01);
+    m_paramsH->d0 = Real(m_initial_spacing);
     m_paramsH->ood0 = 1 / m_paramsH->d0;
     m_paramsH->d0_multiplier = Real(1.2);
     m_paramsH->h = m_paramsH->d0_multiplier * m_paramsH->d0;
@@ -243,8 +244,8 @@ void ChFsiFluidSystemSPH::SetComputationalDomain(const ChAABB& computational_AAB
         ApplyComputationalDomain(computational_AABB);
         return;
     }
-    m_paramsH->cMin = ToReal3(computational_AABB.min);
-    m_paramsH->cMax = ToReal3(computational_AABB.max);
+    m_paramsH->cMin = ToReal3(computational_AABB.min - m_data_mgr->terrain_origin);
+    m_paramsH->cMax = ToReal3(computational_AABB.max - m_data_mgr->terrain_origin);
     m_paramsH->use_default_limits = false;
     m_paramsH->bc_type = bc_type;
 }
@@ -255,8 +256,8 @@ void ChFsiFluidSystemSPH::SetComputationalDomain(const ChAABB& computational_AAB
         ApplyComputationalDomain(computational_AABB);
         return;
     }
-    m_paramsH->cMin = ToReal3(computational_AABB.min);
-    m_paramsH->cMax = ToReal3(computational_AABB.max);
+    m_paramsH->cMin = ToReal3(computational_AABB.min - m_data_mgr->terrain_origin);
+    m_paramsH->cMax = ToReal3(computational_AABB.max - m_data_mgr->terrain_origin);
     m_paramsH->use_default_limits = false;
 }
 
@@ -331,7 +332,8 @@ void ChFsiFluidSystemSPH::SetBodyForce(const ChVector3d& force) {
 
 void ChFsiFluidSystemSPH::SetInitialSpacing(double spacing) {
     ChAssertAlways(!m_is_initialized);
-    m_paramsH->d0 = (Real)spacing;
+    m_initial_spacing = spacing;
+    m_paramsH->d0 = Real(spacing);
     m_paramsH->ood0 = 1 / m_paramsH->d0;
     m_paramsH->volume0 = cube(m_paramsH->d0);
     m_paramsH->markerMass = m_paramsH->volume0 * m_paramsH->rho0;
@@ -683,13 +685,8 @@ void ChFsiFluidSystemSPH::SetSPHParameters(const SPHParameters& sph_params) {
     m_paramsH->kernel_type = sph_params.kernel_type;
     m_paramsH->shifting_method = sph_params.shifting_method;
 
-    m_paramsH->d0 = sph_params.initial_spacing;
-    m_paramsH->volume0 = cube(m_paramsH->d0);
-    m_paramsH->markerMass = m_paramsH->volume0 * m_paramsH->rho0;
     m_paramsH->d0_multiplier = sph_params.d0_multiplier;
-    m_paramsH->h = m_paramsH->d0_multiplier * m_paramsH->d0;
-    m_paramsH->ood0 = 1 / m_paramsH->d0;
-    m_paramsH->ooh = 1 / m_paramsH->h;
+    SetInitialSpacing(sph_params.initial_spacing);
 
     m_paramsH->v_Max = sph_params.max_velocity;
     m_paramsH->shifting_xsph_eps = sph_params.shifting_xsph_eps;
@@ -780,7 +777,7 @@ std::string ChFsiFluidSystemSPH::GetSphIntegrationSchemeString() const {
 void ChFsiFluidSystemSPH::LoadSolidStates(const std::vector<FsiBodyState>& body_states) {
     size_t num_bodies = body_states.size();
     for (size_t i = 0; i < num_bodies; i++) {
-        m_data_mgr->fsiBodyState_H->pos[i] = ToReal3(body_states[i].pos);
+        m_data_mgr->fsiBodyState_H->pos[i] = ToReal3(body_states[i].pos - m_data_mgr->terrain_origin);
         m_data_mgr->fsiBodyState_H->lin_vel[i] = ToReal3(body_states[i].lin_vel);
         m_data_mgr->fsiBodyState_H->lin_acc[i] = ToReal3(body_states[i].lin_acc);
         m_data_mgr->fsiBodyState_H->rot[i] = ToReal4(body_states[i].rot);
@@ -817,7 +814,7 @@ void ChFsiFluidSystemSPH::LoadSolidStates(const std::vector<FsiBodyState>& body_
     {
         size_t num_bodies = body_states.size();
         for (size_t i = 0; i < num_bodies; i++) {
-            m_data_mgr->fsiBodyState_H->pos[i] = ToReal3(body_states[i].pos);
+            m_data_mgr->fsiBodyState_H->pos[i] = ToReal3(body_states[i].pos - m_data_mgr->terrain_origin);
             m_data_mgr->fsiBodyState_H->lin_vel[i] = ToReal3(body_states[i].lin_vel);
             m_data_mgr->fsiBodyState_H->lin_acc[i] = ToReal3(body_states[i].lin_acc);
             m_data_mgr->fsiBodyState_H->rot[i] = ToReal4(body_states[i].rot);
@@ -1234,10 +1231,15 @@ void ChFsiFluidSystemSPH::CreateRigidBodyBce(std::shared_ptr<FsiBody> fsi_body, 
         const auto& X_G_R = fsi_body->body->GetFrameRefToAbs();
         std::transform(bce_coords.begin(), bce_coords.end(), std::back_inserter(bce), [&X_G_R](ChVector3d& v) { return X_G_R.TransformPointLocalToParent(v); });
 
-        // Get local BCE coordinates relative to centroidal frame
-        bce_coords.clear();
-        const auto& X_G_COM = fsi_body->body->GetFrameCOMToAbs();
-        std::transform(bce.begin(), bce.end(), std::back_inserter(bce_coords), [&X_G_COM](ChVector3d& v) { return X_G_COM.TransformPointParentToLocal(v); });
+        // Keep body-local coordinates local. A round trip through world positions loses precision
+        // on distant terrain, even before the conversion to solver precision.
+        const ChFramed& X_G_COM = fsi_body->body->GetFrameCOMToAbs();
+        if (&X_G_R != &X_G_COM) {
+            auto aux = dynamic_cast<const ChBodyAuxRef*>(fsi_body->body.get());
+            const ChFramed X_COM_R = aux ? aux->GetFrameRefToCOM() : X_G_COM.TransformParentToLocal(X_G_R);
+            for (auto& point : bce_coords)
+                point = X_COM_R.TransformPointLocalToParent(point);
+        }
 
         // Set BCE body association
         bce_ids.resize(bce_coords.size(), fsi_body->index);
@@ -1570,7 +1572,7 @@ void ChFsiFluidSystemSPH::AddRigidBodyBce(const FsiSphBody& fsisph_body) {
     // Add BCE markers and load their local coordinates and body associations
     auto num_bce = fsisph_body.bce.size();
     for (size_t i = 0; i < num_bce; i++) {
-        m_data_mgr->AddBceMarker(MarkerType::BCE_RIGID, ToReal3(fsisph_body.bce[i]), {0, 0, 0});
+        m_data_mgr->AddBceMarker(MarkerType::BCE_RIGID, ToReal3(fsisph_body.bce[i] - m_data_mgr->terrain_origin), {0, 0, 0});
         m_data_mgr->rigid_BCEcoords_H.push_back(ToReal3(fsisph_body.bce_coords[i]));
         m_data_mgr->rigid_BCEsolids_H.push_back(fsisph_body.bce_ids[i]);
     }
@@ -1649,8 +1651,8 @@ void ChFsiFluidSystemSPH::DeriveDomainGridQuantities() {
 // altered) by floor()/rounding jitter - and uploads the parameters to all device
 // translation units. A rejected update leaves the previous domain fully intact.
 void ChFsiFluidSystemSPH::ApplyComputationalDomain(const ChAABB& computational_AABB) {
-    Real3 new_cMin = ToReal3(computational_AABB.min);
-    Real3 new_cMax = ToReal3(computational_AABB.max);
+    Real3 new_cMin = ToReal3(computational_AABB.min - m_data_mgr->terrain_origin);
+    Real3 new_cMax = ToReal3(computational_AABB.max - m_data_mgr->terrain_origin);
     Real3 old_ext = m_paramsH->cMax - m_paramsH->cMin;
     Real3 new_ext = new_cMax - new_cMin;
 
@@ -2179,6 +2181,7 @@ void ChFsiFluidSystemSPH::SynchronizeCopyStream() const {
 //------------------------------------------------------------------------------
 
 void ChFsiFluidSystemSPH::WriteParticleFile(const std::string& filename) const {
+    SynchronizeCopyStream();
     writeParticleFileCSV(filename, *m_data_mgr);
 }
 
@@ -3135,7 +3138,8 @@ ChVector3d ChFsiFluidSystemSPH::GetContainerDim() const {
 }
 
 ChAABB ChFsiFluidSystemSPH::GetComputationalDomain() const {
-    return ChAABB(ToChVector(m_paramsH->cMin), ToChVector(m_paramsH->cMax));
+    const auto& origin = m_data_mgr->terrain_origin;
+    return ChAABB(origin + ToChVector(m_paramsH->cMin), origin + ToChVector(m_paramsH->cMax));
 }
 
 double ChFsiFluidSystemSPH::GetDensity() const {
@@ -3207,11 +3211,12 @@ size_t ChFsiFluidSystemSPH::GetNumBoundaryMarkers() const {
 //------------------------------------------------------------------------------
 
 std::vector<ChVector3d> ChFsiFluidSystemSPH::GetParticlePositions(MarkerGroup group) const {
-    auto pos3 = GetPositions(group);
-
+    SynchronizeCopyStream();
+    auto pos3 = m_data_mgr->GetPositions(group);
     std::vector<ChVector3d> pos;
+    pos.reserve(pos3.size());
     for (const auto& p : pos3)
-        pos.push_back(ToChVector(p));
+        pos.push_back(m_data_mgr->terrain_origin + ToChVector(p));
 
     return pos;
 }
@@ -3292,7 +3297,8 @@ std::vector<ChVector3d> ChFsiFluidSystemSPH::GetParticleStressOffDiagonal(Marker
 //------------------------------------------------------------------------------
 
 std::vector<int> ChFsiFluidSystemSPH::FindParticlesInBox(const ChFrame<>& frame, const ChVector3d& size, MarkerGroup group) {
-    const ChVector3d& Pos = frame.GetPos();
+    SynchronizeCopyStream();
+    const ChVector3d Pos = frame.GetPos() - m_data_mgr->terrain_origin;
     ChVector3d Ax = frame.GetRotMat().GetAxisX();
     ChVector3d Ay = frame.GetRotMat().GetAxisY();
     ChVector3d Az = frame.GetRotMat().GetAxisZ();
@@ -3306,9 +3312,17 @@ std::vector<int> ChFsiFluidSystemSPH::FindParticlesInBox(const ChFrame<>& frame,
     return m_data_mgr->FindParticlesInBox(group, hsize, pos, ax, ay, az);
 }
 
+static std::vector<Real3> WorldPositions(std::vector<Real3> positions, const ChVector3d& origin) {
+    if (origin != VNULL) {
+        for (auto& p : positions)
+            p = ToReal3(origin + ToChVector(p));
+    }
+    return positions;
+}
+
 std::vector<Real3> ChFsiFluidSystemSPH::GetPositions(MarkerGroup group) const {
     SynchronizeCopyStream();
-    return m_data_mgr->GetPositions(group);
+    return WorldPositions(m_data_mgr->GetPositions(group), m_data_mgr->terrain_origin);
 }
 
 ChFsiSphMarkerDeviceView ChFsiFluidSystemSPH::GetMarkerDeviceView() const {
@@ -3316,7 +3330,7 @@ ChFsiSphMarkerDeviceView ChFsiFluidSystemSPH::GetMarkerDeviceView() const {
 
     SynchronizeCopyStream();
 
-    const auto& pos_rad = m_data_mgr->sphMarkers_D->posRadD;
+    const auto& pos_rad = m_data_mgr->WorldPositions();
     view.pos_rad = pos_rad.empty() ? nullptr : thrust::raw_pointer_cast(pos_rad.data());
     view.num_fluid_markers = m_data_mgr->countersH->numFluidMarkers;
 
@@ -3358,7 +3372,7 @@ std::vector<int> ChFsiFluidSystemSPH::GetFreeSurfaceFlags(MarkerGroup group) con
 
 std::vector<Real3> ChFsiFluidSystemSPH::GetPositions(const std::vector<int>& indices) const {
     SynchronizeCopyStream();
-    return m_data_mgr->GetPositions(indices);
+    return WorldPositions(m_data_mgr->GetPositions(indices), m_data_mgr->terrain_origin);
 }
 
 std::vector<Real3> ChFsiFluidSystemSPH::GetVelocities(const std::vector<int>& indices) const {

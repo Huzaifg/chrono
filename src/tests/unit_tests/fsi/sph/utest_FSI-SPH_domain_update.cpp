@@ -27,10 +27,12 @@
 // =============================================================================
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include "chrono/physics/ChSystemSMC.h"
 
@@ -67,7 +69,75 @@ void Check(const std::string& name, bool cond) {
     }
 }
 
+// Move the entire original bed out of the window and back without integrating during the trip.
+std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
+    ChSystemSMC sys;
+    // A non-binary pitch exposes cumulative drift if the global lattice uses FP32 spacing.
+    const double dx = 0.02;
+    const double offset = 1.0 / 1024;
+    ChFsiProblemCartesian fsi(dx, &sys);
+    auto sph = fsi.GetFluidSystemSPH();
+    fsi.SetGravitationalAcceleration(ChVector3d(0, 0, -9.81));
+    ChFsiFluidSystemSPH::SoilProperties soil;
+    soil.density = 1700;
+    soil.Young_modulus = 1e6;
+    soil.Poisson_ratio = 0.3;
+    fsi.SetCrmSPH(soil);
+    ChFsiFluidSystemSPH::SPHParameters params;
+    params.initial_spacing = dx;
+    params.d0_multiplier = 1.2;
+    params.num_proximity_search_steps = 3;
+    params.viscosity_method = ViscosityMethod::ARTIFICIAL_BILATERAL;
+    fsi.SetSPHParameters(params);
+    fsi.SetStepSizeCFD(1e-4);
+    fsi.SetStepsizeMBD(1e-4);
+    auto body = chrono_types::make_shared<ChBody>();
+    body->SetFixed(true);
+    // At 40 km this sub-millimeter offset would disappear if cast to float before subtracting the origin.
+    const ChVector3d start = origin + ChVector3d(offset, -offset, 0.035);
+    body->SetPos(start);
+    sys.AddBody(body);
+    fsi.AddRigidBodySphere(body, VNULL, 0.03, false);
+    fsi.SetActiveDomainCylinder(0.09);
+    ChFsiTerrainWindow::Config config;
+    config.tile_cells = 8;
+    config.tiles_per_side = 5;
+    config.layers = 6;
+    config.max_height = dx;
+    config.height = [dx, origin](double x, double y) { return x - origin.x() < -0.2 || y - origin.y() > 0.2 ? dx : 0; };
+    auto& window = fsi.ConstructStreamingPatch(config, body);
+    fsi.Initialize();
+    Check("streamed depth excludes surface relief", fsi.GetSPHDepth() == (config.layers - 1) * dx);
+    for (int i = 0; i < 4; ++i)
+        fsi.DoStepDynamics(1e-4);
+
+    auto snapshot = [&] {
+        auto fluid = MarkerGroup::FLUID;
+        return std::make_tuple(sph->GetParticlePositions(fluid), sph->GetParticleVelocities(fluid), sph->GetParticleFluidProperties(fluid),
+                               sph->GetParticleStressDiagonal(fluid), sph->GetParticleStressOffDiagonal(fluid));
+    };
+    auto initial = snapshot();
+    const auto& points = std::get<0>(initial);
+    Check("soil positions use the world frame", !points.empty() && (points.front() - origin).Length() < 1);
+    auto ids = sph->FindParticlesInBox(ChFramed(origin), ChVector3d(1, 1, 1), MarkerGroup::FLUID);
+    Check("world-space marker query covers the bed", ids.size() == points.size() && !ids.empty());
+    for (int i : {1, 2, 3, 4, 5, 4, 3, 2, 1, 0}) {
+        body->SetPos(start + ChVector3d(-i * dx * config.tile_cells, i * dx * config.tile_cells, 0));
+        window.Synchronize(body->GetPos());
+        auto center = sph->GetComputationalDomain().Center();
+        Check("world domain follows the tile center",
+              std::abs(center.x() - body->GetPos().x() + offset) < 1e-10 && std::abs(center.y() - body->GetPos().y() - offset) < 1e-10);
+    }
+    auto stats = window.GetStats();
+    Check("streamed soil returns exactly after diagonal reversal", initial == snapshot() && stats.restored > 0 && stats.cached_tiles == 0);
+    fsi.DoStepDynamics(1e-4);
+    return sph->GetParticleVelocities(MarkerGroup::FLUID);
+}
+
 int main(int argc, char* argv[]) {
+    auto near_vel = TestStreamingPatch(VNULL);
+    auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0));
+    Check("translation preserves the resumed soil velocity field", near_vel == far_vel);
     ChSystemSMC sysMBS;
     ChFsiProblemCartesian fsi(initial_spacing, &sysMBS);
     fsi.SetVerbose(false);

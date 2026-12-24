@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -192,9 +193,22 @@ void saveParticleDataCFD(const std::string& dir,
 // -----------------------------------------------------------------------------
 // CRM particle data
 
+// Restore world coordinates only when writing them. A conversion through Real would erase
+// sub-millimeter motion in distant tiles. Leave the precision of all other fields unchanged.
+template <class Point>
+static std::ostream& WritePosition(std::ostream& out, const Point& p, const ChVector3d& origin, const char* delim = ", ") {
+    if (origin == VNULL)
+        return out << p.x << delim << p.y << delim << p.z;
+    auto precision = out.precision(std::numeric_limits<double>::max_digits10);
+    out << origin.x() + p.x << delim << origin.y() + p.y << delim << p.z;
+    out.precision(precision);
+    return out;
+}
+
 // Worker function to output CRM information for markers in specified range.
 void SaveFileCRM(const std::string& filename,
                  OutputLevel level,
+                 const ChVector3d& origin,
                  thrust::host_vector<Real4> pos,
                  thrust::host_vector<Real3> vel,
                  thrust::host_vector<Real4> acc,
@@ -233,14 +247,14 @@ void SaveFileCRM(const std::string& filename,
 
         switch (level) {
             case OutputLevel::STATE:
-                sstream << p.x << ", " << p.y << ", " << p.z << ", " << v_len << ", " << a_len << std::endl;
+                WritePosition(sstream, p, origin) << ", " << v_len << ", " << a_len << std::endl;
                 break;
             case OutputLevel::STATE_PRESSURE:
-                sstream << p.x << ", " << p.y << ", " << p.z << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", " << rp.y
+                WritePosition(sstream, p, origin) << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", " << rp.y
                         << std::endl;
                 break;
             case OutputLevel::CRM_FULL:
-                sstream << p.x << ", " << p.y << ", " << p.z << ", " << p.w << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", "
+                WritePosition(sstream, p, origin) << ", " << p.w << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", "
                         << tn.x << ", " << tn.y << ", " << tn.z << ", " << ts.x << ", " << ts.y << ", " << ts.z << ", " << pcEvSv_i.x << ", " << pcEvSv_i.y << ", " << pcEvSv_i.z
                         << std::endl;
                 break;
@@ -255,6 +269,7 @@ void SaveFileCRM(const std::string& filename,
 void SaveAllCRM(const std::string& dir,
                 int frame,
                 OutputLevel level,
+                const ChVector3d& origin,
                 thrust::host_vector<Real4> pos,
                 thrust::host_vector<Real3> vel,
                 thrust::host_vector<Real4> acc,
@@ -270,7 +285,7 @@ void SaveAllCRM(const std::string& dir,
     // Save helper and ghost particles to files
     if (haveHelper || haveGhost) {
         std::string filename = dir + "/others" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level,                                                 //
+        SaveFileCRM(filename, level, origin,                                          //
                     pos, vel, acc, rhoPresMu, tau_normal, tau_shear,                 //
                     pcEvSv,                                                          //
                     referenceArray[0].x, referenceArray[haveHelper + haveGhost].y);  //
@@ -279,7 +294,7 @@ void SaveAllCRM(const std::string& dir,
     // Save fluid/granular SPH particles to files
     {
         std::string filename = dir + "/fluid" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level,                                                                    //
+        SaveFileCRM(filename, level, origin,                                                             //
                     pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv,                            //
                     referenceArray[haveHelper + haveGhost].x, referenceArray[haveHelper + haveGhost].y  //
         );
@@ -288,7 +303,7 @@ void SaveAllCRM(const std::string& dir,
     // Save boundary BCE particles to files
     if (frame == 0) {
         std::string filename = dir + "/boundary" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level,                                                                              //
+        SaveFileCRM(filename, level, origin,                                                                       //
                     pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv,                                      //
                     referenceArray[haveHelper + haveGhost + 1].x, referenceArray[haveHelper + haveGhost + 1].y);  //
     }
@@ -297,7 +312,7 @@ void SaveAllCRM(const std::string& dir,
     int refSize = (int)referenceArray.size();
     if (refSize > haveHelper + haveGhost + 2 && referenceArray[2].z == 1) {
         std::string filename = dir + "/rigidBCE" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level,                                                               //
+        SaveFileCRM(filename, level, origin,                                                        //
                     pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv,                       //
                     referenceArray[haveHelper + haveGhost + 2].x, referenceArray[refSize - 1].y);  //
     }
@@ -306,7 +321,7 @@ void SaveAllCRM(const std::string& dir,
     int refSize_fea = (int)referenceArrayFEA.size();
     if (refSize_fea > 0) {
         std::string filename = dir + "/flexBCE" + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level,                                                         //
+        SaveFileCRM(filename, level, origin,                                                  //
                     pos, vel, acc, rhoPresMu, tau_normal, tau_shear,                         //
                     pcEvSv, referenceArrayFEA[0].x, referenceArrayFEA[refSize_fea - 1].y);  //
     }
@@ -317,7 +332,8 @@ void saveParticleDataCRM(const std::string& dir, OutputLevel level, FsiDataManag
                         data_mgr.sphMarkers_D->posRadD, data_mgr.sphMarkers_D->velMasD,                         //
                         data_mgr.derivVelRhoOriginalD, data_mgr.sphMarkers_D->rhoPresMuD,                       //
                         data_mgr.sphMarkers_D->tauXxYyZzD, data_mgr.sphMarkers_D->tauXyXzYzD,                   //
-                        data_mgr.sphMarkers_D->pcEvSvD, data_mgr.referenceArray, data_mgr.referenceArray_FEA);  //
+                        data_mgr.sphMarkers_D->pcEvSvD, data_mgr.referenceArray, data_mgr.referenceArray_FEA,    //
+                        data_mgr.terrain_origin);
 }
 
 void saveParticleDataCRM(const std::string& dir,
@@ -330,7 +346,8 @@ void saveParticleDataCRM(const std::string& dir,
                          const thrust::device_vector<Real3>& tauXyXzYzD,
                          const thrust::device_vector<Real3>& pcEvSvD,
                          const thrust::host_vector<int4>& referenceArray,
-                         const thrust::host_vector<int4>& referenceArrayFEA) {
+                         const thrust::host_vector<int4>& referenceArrayFEA,
+                         const ChVector3d& origin) {
     thrust::host_vector<Real4> pos = posRadD;
     thrust::host_vector<Real3> vel = velMasD;
     thrust::host_vector<Real4> acc = derivVelRhoD;
@@ -345,7 +362,7 @@ void saveParticleDataCRM(const std::string& dir,
 
     // Start printing in a separate thread and detach the thread to allow independent execution
     std::thread th(SaveAllCRM,                                               //
-                   dir, frame, level,                                        //
+                   dir, frame, level, origin,                                //
                    pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv,  //
                    referenceArray, referenceArrayFEA);                       //
     th.detach();
@@ -358,6 +375,7 @@ void saveParticleDataCRM(const std::string& dir,
 void SaveAllSolid(const std::string& dir,
                   const std::string& delim,
                   double time,
+                  const ChVector3d& origin,
                   thrust::host_vector<Real3> posRigid,
                   thrust::host_vector<Real4> rotRigid,
                   thrust::host_vector<Real3> velRigid,
@@ -384,7 +402,7 @@ void SaveAllSolid(const std::string& dir,
 
         std::string filename = dir + "/FSI_body" + std::to_string(i) + ".csv";
         std::ofstream file(filename, std::fstream::app);
-        file << time << delim << pos.x << delim << pos.y << delim << pos.z << delim << rot.x << delim << rot.y << delim << rot.z << delim << rot.w << delim << vel.x << delim
+        WritePosition(file << time << delim, pos, origin, delim.c_str()) << delim << rot.x << delim << rot.y << delim << rot.z << delim << rot.w << delim << vel.x << delim
              << vel.y << delim << vel.z << delim << force.x << delim << force.y << delim << force.z << delim << torque.x << delim << torque.y << delim << torque.z << std::endl;
         file.close();
     }
@@ -424,7 +442,7 @@ void saveSolidData(const std::string& dir, double time, FsiDataManager& data_mgr
                   data_mgr.fsiMesh1DState_D->pos, data_mgr.fsiMesh1DState_D->vel,  //
                   data_mgr.flex1D_FSIforces_D,                                     //
                   data_mgr.fsiMesh2DState_D->pos, data_mgr.fsiMesh2DState_D->vel,  //
-                  data_mgr.flex2D_FSIforces_D);                                    //
+                  data_mgr.flex2D_FSIforces_D, data_mgr.terrain_origin);
 }
 
 void saveSolidData(const std::string& dir,
@@ -439,7 +457,8 @@ void saveSolidData(const std::string& dir,
                    const thrust::device_vector<Real3>& force1DNodeD,
                    const thrust::device_vector<Real3>& pos2DNodeD,
                    const thrust::device_vector<Real3>& vel2DNodeD,
-                   const thrust::device_vector<Real3>& force2DNodeD) {
+                   const thrust::device_vector<Real3>& force2DNodeD,
+                   const ChVector3d& origin) {
     const std::string delim = ",";
 
     // Copy data arrays to host
@@ -491,7 +510,7 @@ void saveSolidData(const std::string& dir,
 
     // Start printing in a separate thread and detach the thread to allow independent execution
     std::thread th(SaveAllSolid,                                                //
-                   dir, delim, time,                                            //
+                   dir, delim, time, origin,                                    //
                    posRigidH, rotRigidH, velRigidH, forceRigidH, torqueRigidH,  //
                    pos1DNodeH, vel1DNodeH, force1DNodeH,                        //
                    pos2DNodeH, vel2DNodeH, force2DNodeH);                       //
@@ -501,14 +520,16 @@ void saveSolidData(const std::string& dir,
 // -----------------------------------------------------------------------------
 
 void writeParticleFileCSV(const std::string& filename, FsiDataManager& data_mgr) {
-    writeParticleFileCSV(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.sphMarkers_D->velMasD, data_mgr.sphMarkers_D->rhoPresMuD, data_mgr.referenceArray);
+    writeParticleFileCSV(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.sphMarkers_D->velMasD, data_mgr.sphMarkers_D->rhoPresMuD,
+                         data_mgr.referenceArray, data_mgr.terrain_origin);
 }
 
 void writeParticleFileCSV(const std::string& outfilename,
                           thrust::device_vector<Real4>& posRadD,
                           thrust::device_vector<Real3>& velMasD,
                           thrust::device_vector<Real4>& rhoPresMuD,
-                          thrust::host_vector<int4>& referenceArray) {
+                          thrust::host_vector<int4>& referenceArray,
+                          const ChVector3d& origin) {
     thrust::host_vector<Real4> posRadH = posRadD;
     thrust::host_vector<Real3> velMasH = velMasD;
     thrust::host_vector<Real4> rhoPresMuH = rhoPresMuD;
@@ -530,7 +551,7 @@ void writeParticleFileCSV(const std::string& outfilename,
         Real3 vel = velMasH[i] + mR3(Real(1e-20));
 
         Real velMag = length(vel);
-        ss << pos.x << ", " << pos.y << ", " << pos.z << ", " << vel.x + eps << ", " << vel.y + eps << ", " << vel.z + eps << ", " << velMag + eps << ", " << rP.x << ", "
+        WritePosition(ss, pos, origin) << ", " << vel.x + eps << ", " << vel.y + eps << ", " << vel.z + eps << ", " << velMag + eps << ", " << rP.x << ", "
            << rP.y + eps << std::endl;
     }
 
@@ -541,10 +562,10 @@ void writeParticleFileCSV(const std::string& outfilename,
 // -----------------------------------------------------------------------------
 
 void writeParticleFileJSON(const std::string& filename, FsiDataManager& data_mgr) {
-    writeParticleFileJSON(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.referenceArray);
+    writeParticleFileJSON(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.referenceArray, data_mgr.terrain_origin);
 }
 
-void writeParticleFileJSON(const std::string& outfilename, thrust::device_vector<Real4>& posRadD, thrust::host_vector<int4>& referenceArray) {
+void writeParticleFileJSON(const std::string& outfilename, thrust::device_vector<Real4>& posRadD, thrust::host_vector<int4>& referenceArray, const ChVector3d& origin) {
     thrust::host_vector<Real4> posRadH = posRadD;
 
     bool haveHelper = (referenceArray[0].z == -3) ? true : false;
@@ -558,12 +579,12 @@ void writeParticleFileJSON(const std::string& outfilename, thrust::device_vector
     size_t i;
     for (i = referenceArray[haveHelper + haveGhost].x; i < referenceArray[haveHelper + haveGhost].y - 1; i++) {
         Real4 pos = posRadH[i];
-        ss << "[" << pos.x << ", " << pos.y << ", " << pos.z << "],\n";
+        WritePosition(ss << "[", pos, origin) << "],\n";
     }
     {
         i = referenceArray[haveHelper + haveGhost].y - 1;
         Real4 pos = posRadH[i];
-        ss << "[" << pos.x << ", " << pos.y << ", " << pos.z << "]\n";
+        WritePosition(ss << "[", pos, origin) << "]\n";
     }
     ss << "]\n";
 

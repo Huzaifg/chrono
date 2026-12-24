@@ -750,6 +750,25 @@ static std::vector<Real3> CopyRange(const thrust::device_vector<Real3>& data_D, 
     return data_H;
 }
 
+// Keep the native device view in world coordinates without feeding rounded world positions back into SPH.
+struct WorldPosition {
+    double x, y;
+    __host__ __device__ Real4 operator()(Real4 pos) const {
+        pos.x = Real(x + pos.x);
+        pos.y = Real(y + pos.y);
+        return pos;
+    }
+};
+
+const thrust::device_vector<Real4>& FsiDataManager::WorldPositions() {
+    auto& local = sphMarkers_D->posRadD;
+    if (terrain_origin == VNULL)
+        return local;
+    world_pos.resize(local.size());
+    thrust::transform(local.begin(), local.end(), world_pos.begin(), WorldPosition{terrain_origin.x(), terrain_origin.y()});
+    return world_pos;
+}
+
 std::vector<Real3> FsiDataManager::GetPositions(MarkerGroup group) {
     return CopyRange(sphMarkers_D->posRadD, GetMarkerRange(group));
 }
@@ -950,6 +969,7 @@ size_t FsiDataManager::GetCurrentGPUMemoryUsage() const {
 
     // SPH marker data
     total_bytes += sphMarkers_D->posRadD.capacity() * sizeof(Real4);
+    total_bytes += world_pos.capacity() * sizeof(Real4);
     total_bytes += sphMarkers_D->velMasD.capacity() * sizeof(Real3);
     total_bytes += sphMarkers_D->rhoPresMuD.capacity() * sizeof(Real4);
     total_bytes += sphMarkers_D->tauXxYyZzD.capacity() * sizeof(Real3);

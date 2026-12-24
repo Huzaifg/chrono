@@ -30,6 +30,7 @@
 
 #include "chrono_fsi/ChApiFsi.h"
 #include "chrono_fsi/sph/ChFsiSystemSPH.h"
+#include "chrono_fsi/sph/ChFsiTerrainWindow.h"
 #include "chrono_fsi/sph/ChFsiSplashsurfSPH.h"
 #include "chrono_fsi/sph/physics/SphParticleRelocator.cuh"
 
@@ -210,10 +211,10 @@ class CH_FSI_API ChFsiProblemSPH {
     std::shared_ptr<ChBody> GetGroundBody() const { return m_ground; }
 
     /// Get number of SPH particles.
-    size_t GetNumSPHParticles() const { return m_sph.size(); }
+    size_t GetNumSPHParticles() const { return m_window ? m_sysSPH->GetNumFluidMarkers() : m_sph.size(); }
 
     /// Get number of boundary BCE markers.
-    size_t GetNumBoundaryBCEMarkers() const { return m_bce.size(); }
+    size_t GetNumBoundaryBCEMarkers() const { return m_window ? m_sysSPH->GetNumBoundaryMarkers() : m_bce.size(); }
 
     /// Get limits of computational domain.
     const ChAABB& GetComputationalDomain() const { return m_domain_aabb; }
@@ -337,6 +338,8 @@ class CH_FSI_API ChFsiProblemSPH {
     std::shared_ptr<ChFsiSplashsurfSPH> m_splashsurf;  ///< surface reconstructor
     double m_spacing;                                  ///< particle and marker spacing
     std::shared_ptr<ChBody> m_ground;                  ///< ground body
+    std::unique_ptr<ChFsiTerrainWindow> m_window;
+    std::shared_ptr<ChBody> m_window_body;
     GridPoints m_sph;                                  ///< SPH particle grid locations
     GridPoints m_bce;                                  ///< boundary BCE marker grid locations
     ChVector3d m_offset_sph;                           ///< SPH particles offset
@@ -372,6 +375,11 @@ class CH_FSI_API ChFsiProblemCartesian : public ChFsiProblemSPH {
     /// Create a ChFsiProblemSPH object.
     /// No SPH parameters are set.
     ChFsiProblemCartesian(double spacing, ChSystem* sys = nullptr);
+
+    /// Build a persistent XY terrain window instead of calling Construct. Configure CRM and SetActiveDomainCylinder
+    /// first, add the rigid wheels without embedded-volume pruning, and call Initialize after this function.
+    /// DoStepDynamics (or CRMTerrain::Advance) tracks the specified chassis. The returned reference belongs to this problem.
+    ChFsiTerrainWindow& ConstructStreamingPatch(const ChFsiTerrainWindow::Config& config, std::shared_ptr<ChBody> chassis);
 
     /// Construct using information from the specified files.
     /// The SPH particle and BCE marker locations are assumed to be provided on an integer grid.

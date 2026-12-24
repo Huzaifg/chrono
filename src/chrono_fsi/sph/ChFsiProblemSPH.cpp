@@ -282,6 +282,15 @@ void ChFsiProblemSPH::Initialize() {
     if (m_sysMBS)
         m_sysMBS->AddBody(m_ground);
 
+    if (m_window) {
+        if (!m_sph.empty() || !m_bce.empty())
+            throw std::logic_error("A streaming patch cannot be combined with a static bed.");
+        m_sysFSI->Initialize();
+        m_splashsurf->SetParticleRadius(m_spacing / 2);
+        m_initialized = true;
+        return;
+    }
+
     // Find the bottom-most and top-most SPH grid points in each vertical column.
     // Do this before pruning, so that the surface is not affected by solids embedded in the SPH volume.
     std::unordered_map<ChVector3i, std::pair<int, int>, CoordHash> columns;
@@ -680,6 +689,10 @@ void ChFsiProblemSPH::SaveInitialMarkers(const std::string& out_dir) const {
 // ----------------------------------------------------------------------------
 
 void ChFsiProblemSPH::DoStepDynamics(double step) {
+    if (m_window && m_window->Synchronize(m_window_body->GetPos())) {
+        m_domain_aabb = m_sysSPH->GetComputationalDomain();
+        m_sph_aabb = m_window->GetSoilBounds();
+    }
     m_sysFSI->DoStepDynamics(step);
 }
 
@@ -745,6 +758,18 @@ void ChFsiProblemSPH::WriteReconstructedSurface(const std::string& dir, const st
 // ============================================================================
 
 ChFsiProblemCartesian::ChFsiProblemCartesian(double spacing, ChSystem* sys) : ChFsiProblemSPH(spacing, sys) {}
+
+ChFsiTerrainWindow& ChFsiProblemCartesian::ConstructStreamingPatch(const ChFsiTerrainWindow::Config& config, std::shared_ptr<ChBody> chassis) {
+    if (!chassis || m_window || !m_sph.empty() || !m_bce.empty() || m_initialized)
+        throw std::logic_error("A streaming patch requires a tracked body and an empty uninitialized terrain.");
+    m_window = std::make_unique<ChFsiTerrainWindow>(*m_sysSPH, config, chassis->GetPos());
+    m_window_body = chassis;
+    m_sph_depth = (config.layers - 1) * m_spacing;
+    m_sph_aabb = m_window->GetSoilBounds();
+    m_domain_aabb = m_sysSPH->GetComputationalDomain();
+    m_bc_type = BC_NONE;
+    return *m_window;
+}
 
 void ChFsiProblemCartesian::Construct(const std::string& sph_file, const std::string& bce_file, const ChVector3d& pos, bool use_grid_coordinates) {
     if (m_verbose) {
