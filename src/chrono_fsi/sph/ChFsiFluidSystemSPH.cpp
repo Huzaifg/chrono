@@ -1231,8 +1231,7 @@ void ChFsiFluidSystemSPH::CreateRigidBodyBce(std::shared_ptr<FsiBody> fsi_body, 
         const auto& X_G_R = fsi_body->body->GetFrameRefToAbs();
         std::transform(bce_coords.begin(), bce_coords.end(), std::back_inserter(bce), [&X_G_R](ChVector3d& v) { return X_G_R.TransformPointLocalToParent(v); });
 
-        // Keep body-local coordinates local. A round trip through world positions loses precision
-        // on distant terrain, even before the conversion to solver precision.
+        // Transform directly from REF to COM to avoid cancellation at distant world positions.
         const ChFramed& X_G_COM = fsi_body->body->GetFrameCOMToAbs();
         if (&X_G_R != &X_G_COM) {
             auto aux = dynamic_cast<const ChBodyAuxRef*>(fsi_body->body.get());

@@ -286,7 +286,7 @@ void ChFsiProblemSPH::Initialize() {
         if (!m_sph.empty() || !m_bce.empty())
             throw std::logic_error("A streaming patch cannot be combined with a static bed.");
         m_sysFSI->Initialize();
-        m_splashsurf->SetParticleRadius(m_spacing / 2);
+        m_splashsurf->SetParticleRadius(m_window->GetSpacing() / 2);
         m_initialized = true;
         return;
     }
@@ -689,10 +689,8 @@ void ChFsiProblemSPH::SaveInitialMarkers(const std::string& out_dir) const {
 // ----------------------------------------------------------------------------
 
 void ChFsiProblemSPH::DoStepDynamics(double step) {
-    if (m_window && m_window->Synchronize(m_window_body->GetPos())) {
-        m_domain_aabb = m_sysSPH->GetComputationalDomain();
-        m_sph_aabb = m_window->GetSoilBounds();
-    }
+    if (m_window)
+        m_window->Synchronize(m_window_body->GetPos());
     m_sysFSI->DoStepDynamics(step);
 }
 
@@ -764,9 +762,7 @@ ChFsiTerrainWindow& ChFsiProblemCartesian::ConstructStreamingPatch(const ChFsiTe
         throw std::logic_error("A streaming patch requires a tracked body and an empty uninitialized terrain.");
     m_window = std::make_unique<ChFsiTerrainWindow>(*m_sysSPH, config, chassis->GetPos());
     m_window_body = chassis;
-    m_sph_depth = (config.layers - 1) * m_spacing;
-    m_sph_aabb = m_window->GetSoilBounds();
-    m_domain_aabb = m_sysSPH->GetComputationalDomain();
+    m_sph_depth = (config.layers - 1) * m_window->GetSpacing();
     m_bc_type = BC_NONE;
     return *m_window;
 }

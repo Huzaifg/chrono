@@ -49,8 +49,8 @@ void saveParticleDataCFD(const std::string& dir,
                          const thrust::host_vector<int4>& referenceArray,
                          const thrust::host_vector<int4>& referenceArrayFEA);
 
-/// Save current CRM SPH data to files.
-/// Create separate files to write fluid, boundary BCE, rigid BCE, and flex BCE marker information.
+/// Save CRM markers in world coordinates, grouped by type.
+/// Streaming boundaries move with the window and are written at every output frame.
 /// The amount of data saved for each marker is controlled by the specified OutputLevel (e.g., for level CRM_FULL, the
 /// output includes stress).
 void saveParticleDataCRM(const std::string& dir, OutputLevel level, FsiDataManager& data_mgr);
@@ -65,7 +65,8 @@ void saveParticleDataCRM(const std::string& dir,
                          const thrust::device_vector<Real3>& pcEvSvD,
                          const thrust::host_vector<int4>& referenceArray,
                          const thrust::host_vector<int4>& referenceArrayFEA,
-                         const ChVector3d& origin = VNULL);
+                         const ChVector3d& origin = VNULL,
+                         bool streaming = false);
 
 /// Save current FSI solid data.
 /// Append states and fluid forces at current time for all solids in the FSI problem.

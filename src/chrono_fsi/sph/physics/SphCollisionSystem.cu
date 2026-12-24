@@ -396,19 +396,18 @@ void SphCollisionSystem::NeighborSearch(std::shared_ptr<SphMarkerDataD> sortedSp
     uint numBlocksShort, numThreadsShort;
     computeGridSize(numActive, 1024, numBlocksShort, numThreadsShort);
 
-    // Execute the kernel
-    thrust::fill(m_data_mgr.numNeighborsPerPart.begin(), m_data_mgr.numNeighborsPerPart.end(), 0);
-
-    // start neighbor search
-    // first pass
+    // Count neighbors only for the sorted markers. The last offset holds the total.
+    auto& offsets = m_data_mgr.numNeighborsPerPart;
+    auto end = offsets.begin() + numActive + 1;
+    thrust::fill(offsets.begin(), end, 0);
     neighborSearchNum<<<numBlocksShort, numThreadsShort>>>(mR4CAST(sortedSphMarkersD->posRadD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
                                                            U1CAST(m_data_mgr.markersProximity_D->cellStartD), U1CAST(m_data_mgr.markersProximity_D->cellEndD), numActive,
                                                            U1CAST(m_data_mgr.numNeighborsPerPart));
 
-    // In-place exclusive scan for num of neighbors
-    thrust::exclusive_scan(m_data_mgr.numNeighborsPerPart.begin(), m_data_mgr.numNeighborsPerPart.end(), m_data_mgr.numNeighborsPerPart.begin());
-    if (m_data_mgr.numNeighborsPerPart.back() > 0) {
-        m_data_mgr.neighborList.resize(m_data_mgr.numNeighborsPerPart.back());
+    thrust::exclusive_scan(offsets.begin(), end, offsets.begin());
+    uint total = offsets[numActive];
+    if (total > 0) {
+        m_data_mgr.neighborList.resize(total);
         thrust::fill(m_data_mgr.neighborList.begin(), m_data_mgr.neighborList.end(), 0);
 
         // second pass

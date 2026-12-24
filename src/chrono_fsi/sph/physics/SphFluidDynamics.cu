@@ -244,8 +244,7 @@ __global__ void UpdateActivityD(const Real4* posRadD,
     // Particle position
     Real3 pos = mR3(posRadD[index]);
 
-    // Use the union of boxes and moving XY footprints. Solid BCE markers must stay in the sorted arrays
-    // for rigid and flexible force reductions, even outside all active domains.
+    // Solid BCEs must remain in the sorted arrays for force reduction, even outside the active region.
     int32_t active = 1;
     int32_t extended = 1;
     if ((has_ad || active_radius > 0) && !IsBceSolidMarker(rhoPreMuD[index].w)) {
@@ -297,7 +296,7 @@ __global__ void UpdateActivityD(const Real4* posRadD,
 
         if (outside_domain) {
             activityIdentifierD[index] = -1;
-            extendedActivityIdD[index] = -1;
+            extendedActivityIdD[index] = 0;
             velMasD[index] = mR3(0.0);
         }
     }
@@ -322,37 +321,16 @@ void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkers
 
 // -----------------------------------------------------------------------------
 
-// Resize data based on the active particles
-// Custom functor for exclusive scan that treats -1 (zombie particles) the same as 0 (sleep particles)
-struct ActivityScanOp {
-    __host__ __device__ int operator()(const int& a, const int& b) const {
-        // Treat -1 the same as 0 (only add positive values)
-        int b_value = (b <= 0) ? 0 : b;
-        return a + b_value;
-    }
-};
-
 bool SphFluidDynamics::CheckActivityArrayResize() {
-    auto& countersH = m_data_mgr.countersH;
+    auto& counters = *m_data_mgr.countersH;
+    const auto& flags = m_data_mgr.extendedActivityIdentifierOriginalD;
+    auto& offsets = m_data_mgr.prefixSumExtendedActivityIdD;
+    thrust::exclusive_scan(thrust::device, flags.begin(), flags.end(), offsets.begin(), 0u);
+    counters.numExtendedParticles = offsets.back();
 
-    // Exclusive scan for extended activity identifier using custom functor to handle -1 values
-    thrust::exclusive_scan(thrust::device,                                          // execution policy
-                           m_data_mgr.extendedActivityIdentifierOriginalD.begin(),  // in start
-                           m_data_mgr.extendedActivityIdentifierOriginalD.end(),    // in end
-                           m_data_mgr.prefixSumExtendedActivityIdD.begin(),         // out start
-                           0,                                                       // initial value
-                           ActivityScanOp());
-
-    // Copy the last element of prefixSumD to host and since we used exclusive scan, need to add the last flag
-    uint lastPrefixVal = m_data_mgr.prefixSumExtendedActivityIdD[countersH->numAllMarkers - 1];
-    int32_t lastFlagInt32;
-    gpuMemcpy(&lastFlagInt32, thrust::raw_pointer_cast(&m_data_mgr.extendedActivityIdentifierOriginalD[countersH->numAllMarkers - 1]), sizeof(int32_t), gpuMemcpyDeviceToHost);
-    uint lastFlag = (lastFlagInt32 > 0) ? 1 : 0;  // Only count positive values
-
-    countersH->numExtendedParticles = lastPrefixVal + lastFlag;
-
-    // A moving footprint can grow back to the full domain after a partial step.
-    return countersH->numExtendedParticles != m_data_mgr.sortedSphMarkers2_D->posRadD.size();
+    // Keep periodic shrinking for partial beds and resize when the full bed becomes active again.
+    return counters.numExtendedParticles < counters.numAllMarkers ||
+           counters.numExtendedParticles != m_data_mgr.sortedSphMarkers2_D->posRadD.size();
 }
 
 // -----------------------------------------------------------------------------

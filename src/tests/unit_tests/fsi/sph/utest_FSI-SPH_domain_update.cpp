@@ -75,7 +75,7 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
     // A non-binary pitch exposes cumulative drift if the global lattice uses FP32 spacing.
     const double dx = 0.02;
     const double offset = 1.0 / 1024;
-    ChFsiProblemCartesian fsi(dx, &sys);
+    ChFsiProblemCartesian fsi(dx / 2, &sys);  // SetSPHParameters below supplies the final spacing.
     auto sph = fsi.GetFluidSystemSPH();
     fsi.SetGravitationalAcceleration(ChVector3d(0, 0, -9.81));
     ChFsiFluidSystemSPH::SoilProperties soil;
@@ -106,6 +106,9 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
     config.max_height = dx;
     config.height = [dx, origin](double x, double y) { return x - origin.x() < -0.2 || y - origin.y() > 0.2 ? dx : 0; };
     auto& window = fsi.ConstructStreamingPatch(config, body);
+    size_t side = config.tiles_per_side * config.tile_cells;
+    Check("resident counts before initialization",
+          fsi.GetNumSPHParticles() == side * side * config.layers && fsi.GetNumBoundaryBCEMarkers() == side * side * sph->GetNumBCELayers());
     fsi.Initialize();
     Check("streamed depth excludes surface relief", fsi.GetSPHDepth() == (config.layers - 1) * dx);
     for (int i = 0; i < 4; ++i)
@@ -121,13 +124,15 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin) {
     Check("soil positions use the world frame", !points.empty() && (points.front() - origin).Length() < 1);
     auto ids = sph->FindParticlesInBox(ChFramed(origin), ChVector3d(1, 1, 1), MarkerGroup::FLUID);
     Check("world-space marker query covers the bed", ids.size() == points.size() && !ids.empty());
+    bool bounds_follow = true;
     for (int i : {1, 2, 3, 4, 5, 4, 3, 2, 1, 0}) {
         body->SetPos(start + ChVector3d(-i * dx * config.tile_cells, i * dx * config.tile_cells, 0));
         window.Synchronize(body->GetPos());
-        auto center = sph->GetComputationalDomain().Center();
-        Check("world domain follows the tile center",
-              std::abs(center.x() - body->GetPos().x() + offset) < 1e-10 && std::abs(center.y() - body->GetPos().y() - offset) < 1e-10);
+        for (const auto& center : {sph->GetComputationalDomain().Center(), fsi.GetComputationalDomain().Center(), fsi.GetSPHBoundingBox().Center()}) {
+            bounds_follow &= std::abs(center.x() - body->GetPos().x() + offset) < 1e-10 && std::abs(center.y() - body->GetPos().y() - offset) < 1e-10;
+        }
     }
+    Check("domain and soil bounds follow the tile center", bounds_follow);
     auto stats = window.GetStats();
     Check("streamed soil returns exactly after diagonal reversal", initial == snapshot() && stats.restored > 0 && stats.cached_tiles == 0);
     fsi.DoStepDynamics(1e-4);

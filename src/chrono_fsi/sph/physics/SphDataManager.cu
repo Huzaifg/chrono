@@ -413,8 +413,9 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
 
     // On first allocation or if we exceed current capacity, grow with buffer
     if (numExtended > m_max_extended_particles) {
-        // Add buffer for future growth
-        uint new_capacity = static_cast<uint>(numExtended * GROWTH_FACTOR);
+        // Never reserve more than the full bed, even during settling.
+        size_t target = static_cast<size_t>(double(numExtended) * GROWTH_FACTOR);
+        uint new_capacity = static_cast<uint>(std::min(countersH->numAllMarkers, target));
 
         // Reserve space in all arrays
         markersProximity_D->gridMarkerHashD.reserve(new_capacity);
@@ -494,6 +495,12 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
         vel_XSPH_D.shrink_to_fit();
         courantViscousTimeStepD.shrink_to_fit();
         accelerationTimeStepD.shrink_to_fit();
+        // The next search rebuilds the list. Release full-bed storage left over from settling.
+        if (neighborList.size() < neighborList.capacity() / 2) {
+            neighborList.clear();
+            neighborList.shrink_to_fit();
+        }
+
         // Update max particles to match new capacity
         m_max_extended_particles = (uint)markersProximity_D->gridMarkerHashD.capacity();
     }
@@ -513,6 +520,9 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
                                 const std::vector<ChAABB>& ad_node1D,
                                 const std::vector<ChAABB>& ad_node2D,
                                 NodeDirections node_directions_mode) {
+    if (active_radius > 0 && (paramsH->physics_problem != PhysicsProblem::CRM || num_fsi_bodies == 0))
+        throw std::invalid_argument("Active cylinders require CRM with at least one rigid FSI body.");
+
     ConstructReferenceArray();
     SetCounters(num_fsi_bodies, num_fsi_meshes1D, num_fsi_nodes1D, num_fsi_elements1D, num_fsi_meshes2D, num_fsi_nodes2D, num_fsi_elements2D);
     const auto& num_all_markers = countersH->numAllMarkers;
@@ -540,8 +550,10 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
 
     activityIdentifierOriginalD.resize(num_all_markers, 1);
     activityIdentifierSortedD.resize(num_all_markers, 1);
-    extendedActivityIdentifierOriginalD.resize(num_all_markers, 1);
-    prefixSumExtendedActivityIdD.resize(num_all_markers, 1);
+
+    // The extra entry lets the exclusive scan return the total in its last slot.
+    extendedActivityIdentifierOriginalD.resize(num_all_markers + 1, 0);
+    prefixSumExtendedActivityIdD.resize(num_all_markers + 1);
     activeListD.resize(num_all_markers, 1);
 
     // Number of neighbors for the particle of given index
@@ -553,6 +565,10 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
     thrust::copy(sphMarkers_H->tauXxYyZzH.begin(), sphMarkers_H->tauXxYyZzH.end(), sphMarkers_D->tauXxYyZzD.begin());
     thrust::copy(sphMarkers_H->tauXyXzYzH.begin(), sphMarkers_H->tauXyXzYzH.end(), sphMarkers_D->tauXyXzYzD.begin());
     thrust::copy(sphMarkers_H->pcEvSvH.begin(), sphMarkers_H->pcEvSvH.end(), sphMarkers_D->pcEvSvD.begin());
+
+    // Streamed tiles use the device state and the window's depth profile after initialization.
+    if (streaming)
+        *sphMarkers_H = SphMarkerDataH{};
 
     fsiBodyState_D->Resize(num_fsi_bodies);
     fsiBodyState_H->Resize(num_fsi_bodies);
@@ -574,8 +590,6 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
     // (inflated by an envelope based on the SPH kernel length), and set the boolean flag indicating whether
     // an AABB is valid or inverted.
 
-    if (active_radius > 0 && (paramsH->physics_problem != PhysicsProblem::CRM || num_fsi_bodies == 0))
-        throw std::invalid_argument("Active cylinders require CRM with at least one rigid FSI body.");
     has_ad = ad_defined;
 
     if (has_ad) {
@@ -762,7 +776,7 @@ struct WorldPosition {
 
 const thrust::device_vector<Real4>& FsiDataManager::WorldPositions() {
     auto& local = sphMarkers_D->posRadD;
-    if (terrain_origin == VNULL)
+    if (!streaming)
         return local;
     world_pos.resize(local.size());
     thrust::transform(local.begin(), local.end(), world_pos.begin(), WorldPosition{terrain_origin.x(), terrain_origin.y()});
@@ -965,7 +979,7 @@ std::vector<int> FsiDataManager::FindParticlesInBox(MarkerGroup group, const Rea
 }
 
 size_t FsiDataManager::GetCurrentGPUMemoryUsage() const {
-    size_t total_bytes = 0;
+    size_t total_bytes = terrain_bytes;
 
     // SPH marker data
     total_bytes += sphMarkers_D->posRadD.capacity() * sizeof(Real4);

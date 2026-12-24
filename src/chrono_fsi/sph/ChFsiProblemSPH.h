@@ -211,19 +211,19 @@ class CH_FSI_API ChFsiProblemSPH {
     std::shared_ptr<ChBody> GetGroundBody() const { return m_ground; }
 
     /// Get number of SPH particles.
-    size_t GetNumSPHParticles() const { return m_window ? m_sysSPH->GetNumFluidMarkers() : m_sph.size(); }
+    size_t GetNumSPHParticles() const { return m_window ? m_window->GetNumSPHParticles() : m_sph.size(); }
 
     /// Get number of boundary BCE markers.
-    size_t GetNumBoundaryBCEMarkers() const { return m_window ? m_sysSPH->GetNumBoundaryMarkers() : m_bce.size(); }
+    size_t GetNumBoundaryBCEMarkers() const { return m_window ? m_window->GetNumBoundaryBCEMarkers() : m_bce.size(); }
 
     /// Get limits of computational domain.
-    const ChAABB& GetComputationalDomain() const { return m_domain_aabb; }
+    const ChAABB& GetComputationalDomain() const { return m_window ? m_window->GetComputationalDomain() : m_domain_aabb; }
 
     /// Get the boundary condition type for the three sides of the computational domain.
     const BoundaryConditions& GetBoundaryConditionTypes() const { return m_bc_type; }
 
     /// Get limits of SPH volume.
-    const ChAABB& GetSPHBoundingBox() const { return m_sph_aabb; }
+    const ChAABB& GetSPHBoundingBox() const { return m_window ? m_window->GetSoilBounds() : m_sph_aabb; }
 
     /// Get the largest depth of the SPH volume.
     /// This is the largest height difference between two SPH particles in the same vertical column at initialization. For
@@ -260,7 +260,7 @@ class CH_FSI_API ChFsiProblemSPH {
     /// directory `fsi_dir`.
     void SaveOutputData(double time, const std::string& sph_dir, const std::string& fsi_dir);
 
-    /// Save the set of initial SPH and BCE grid locations to files in the specified output directory.
+    /// Save initial grid locations for static beds. Streamed beds have no persistent grid and export only body BCEs.
     void SaveInitialMarkers(const std::string& out_dir) const;
 
     /// Reconstruct surface from the current SPH particle data cloud.
@@ -376,9 +376,9 @@ class CH_FSI_API ChFsiProblemCartesian : public ChFsiProblemSPH {
     /// No SPH parameters are set.
     ChFsiProblemCartesian(double spacing, ChSystem* sys = nullptr);
 
-    /// Build a persistent XY terrain window instead of calling Construct. Configure CRM and SetActiveDomainCylinder
-    /// first, add the rigid wheels without embedded-volume pruning, and call Initialize after this function.
-    /// DoStepDynamics (or CRMTerrain::Advance) tracks the specified chassis. The returned reference belongs to this problem.
+    /// Build a moving CRM bed before Initialize(). Configure the soil, gravity and active cylinders first.
+    /// The bed uses depth-based pressure and rigid wheels without embedded-volume pruning.
+    /// DoStepDynamics tracks the chassis. This problem owns the returned window.
     ChFsiTerrainWindow& ConstructStreamingPatch(const ChFsiTerrainWindow::Config& config, std::shared_ptr<ChBody> chassis);
 
     /// Construct using information from the specified files.

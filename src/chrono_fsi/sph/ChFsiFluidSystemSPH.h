@@ -448,7 +448,7 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     void WriteParticleFile(const std::string& filename) const;
 
     /// Save current SPH particle and BCE marker data to files.
-    /// This function creates three CSV files for SPH particles, boundary BCE markers, and solid BCE markers data.
+    /// Streaming beds write each CSV snapshot synchronously to bound host memory use.
     void SaveParticleData(const std::string& dir) const;
 
     /// Save current FSI solid data to files.
