@@ -380,6 +380,14 @@ __device__ inline Real3 InverseRotate_By_RotationMatrix_DeviceHost(const Real3& 
     return mR3(A1.x * r3.x + A2.x * r3.y + A3.x * r3.z, A1.y * r3.x + A2.y * r3.y + A3.y * r3.z, A1.z * r3.x + A2.z * r3.y + A3.z * r3.z);
 }
 
+// Fluid outside the open boundary may leave the active list, but a large excursion is a solver error.
+__device__ inline bool OutsideDomainGuard(const Real3& p) {
+    const Real3 margin = mR3(40 * paramsD.h);
+    const Real3 lo = paramsD.worldOrigin - margin;
+    const Real3 hi = paramsD.worldOrigin + paramsD.boxDims + margin;
+    return p.x < lo.x || p.y < lo.y || p.z < lo.z || p.x > hi.x || p.y > hi.y || p.z > hi.z;
+}
+
 __device__ inline int3 calcGridPos(Real3 p) {
     int3 gridPos;
 
