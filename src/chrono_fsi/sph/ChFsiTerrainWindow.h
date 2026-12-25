@@ -52,6 +52,12 @@ class CH_FSI_API ChFsiTerrainWindow {
         /// Existing scratch directory, or empty for the system temp directory.
         /// The window owns and removes its private subdirectory. Leave it intact during the run.
         std::string cache_directory;
+
+        /// Vertical origin spacing in meters. Zero keeps the origin at world Z = 0.
+        /// A positive value rounds the center tile's surface elevation to this spacing at each shift.
+        /// The height callback returns world Z. min_height and max_height must bound all resident
+        /// surface samples relative to the rounded origin.
+        double vertical_origin_step = 0;
     };
 
     struct Stats {

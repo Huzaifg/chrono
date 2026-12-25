@@ -810,10 +810,11 @@ static std::vector<Real3> CopyRange(const thrust::device_vector<Real3>& data_D, 
 
 // Keep the native device view in world coordinates without feeding rounded world positions back into SPH.
 struct WorldPosition {
-    double x, y;
+    double x, y, z;
     __host__ __device__ Real4 operator()(Real4 pos) const {
         pos.x = Real(x + pos.x);
         pos.y = Real(y + pos.y);
+        pos.z = Real(z + pos.z);
         return pos;
     }
 };
@@ -823,7 +824,7 @@ const thrust::device_vector<Real4>& FsiDataManager::WorldPositions() {
     if (!streaming)
         return local;
     world_pos.resize(local.size());
-    thrust::transform(local.begin(), local.end(), world_pos.begin(), WorldPosition{terrain_origin.x(), terrain_origin.y()});
+    thrust::transform(local.begin(), local.end(), world_pos.begin(), WorldPosition{terrain_origin.x(), terrain_origin.y(), terrain_origin.z()});
     return world_pos;
 }
 

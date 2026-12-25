@@ -12,6 +12,12 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Vertical floating origin for CRM terrain · [PR #4](https://github.com/Huzaifg/chrono/pull/4)
+
+- Set `vertical_origin_step` to follow changes in elevation while keeping the GPU search grid compact.
+- Supply world elevations through the existing height callback and read particle positions in world coordinates.
+- Tile-local heights preserve small deformations as terrain leaves the window and returns.
+
 ### Bounded CPU memory for CRM terrain · [PR #3](https://github.com/Huzaifg/chrono/pull/3)
 
 - `host_cache_bytes` limits compressed soil data in RAM to 128 MiB by default. Set it to zero to send all changed tiles to disk.
