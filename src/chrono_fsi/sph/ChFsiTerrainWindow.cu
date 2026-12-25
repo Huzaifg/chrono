@@ -18,8 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <set>
+#include <list>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -28,6 +27,7 @@
 #include "chrono_fsi/sph/ChFsiFluidSystemSPH.h"
 #include "chrono_fsi/sph/physics/SphBceManager.cuh"
 #include "chrono_fsi/sph/physics/SphDataManager.cuh"
+#include "chrono_fsi/sph/utils/SphTerrainCache.h"
 #include "chrono_fsi/sph/utils/SphUtilsTypeConvert.cuh"
 
 namespace chrono {
@@ -85,12 +85,11 @@ struct Staging {
     }
 };
 
-struct Tile {
-    int x, y;
-    __host__ __device__ Tile operator-(Tile b) const { return {x - b.x, y - b.y}; }
-    bool operator==(Tile b) const { return x == b.x && y == b.y; }
-    bool operator<(Tile b) const { return x == b.x ? y < b.y : x < b.x; }
-};
+using Tile = SphTerrainCache::Tile;
+
+__host__ __device__ Tile operator-(Tile a, Tile b) {
+    return {a.x - b.x, a.y - b.y};
+}
 
 // Original marker order is stable across proximity sorts. Tile slots use that order, never sorted indices.
 struct State {
@@ -254,7 +253,7 @@ __global__ void Install(Grid grid, Tile relative, int slot, Arrays data, const S
 }
 
 // Lossless zero suppression. Copy object representations so signed zeros and MCC history survive a round trip.
-using Payload = std::vector<unsigned char>;
+using Payload = SphTerrainCache::Payload;
 constexpr int words = offsetof(State, frame) / sizeof(Real);
 static_assert(words == 20 && sizeof(State) == words * sizeof(Real) + sizeof(Tile));
 
@@ -297,26 +296,31 @@ Payload Encode(const State* states, int count) {
 
 void Decode(const Payload& bytes, State* states, int count) {
     auto src = bytes.data();
+    const auto end = src + bytes.size();
+    auto read = [&](void* dst, size_t size) {
+        if (size > size_t(end - src))
+            throw std::runtime_error("Truncated CRM tile payload.");
+        std::memcpy(dst, src, size);
+        src += size;
+    };
     std::memset(states, 0, count * sizeof(State));
     for (int i = 0; i < count; ++i) {
         uint32_t mask;
-        std::memcpy(&mask, src, sizeof(mask));
-        src += sizeof(mask);
+        read(&mask, sizeof(mask));
         auto code = mask >> words;
         if (code == wide_frame) {
-            std::memcpy(&states[i].frame, src, sizeof(Tile));
-            src += sizeof(Tile);
+            read(&states[i].frame, sizeof(Tile));
         } else {
             states[i].frame = {int(code & 63) - 31, int(code >> 6) - 31};
         }
         auto dst = reinterpret_cast<unsigned char*>(&states[i]);
         for (int j = 0; j < words; ++j) {
-            if (mask & (1u << j)) {
-                std::memcpy(dst + j * sizeof(Real), src, sizeof(Real));
-                src += sizeof(Real);
-            }
+            if (mask & (1u << j))
+                read(dst + j * sizeof(Real), sizeof(Real));
         }
     }
+    if (src != end)
+        throw std::runtime_error("Invalid CRM tile payload size.");
 }
 
 template <class T>
@@ -328,7 +332,8 @@ T* Raw(thrust::device_vector<T>& v) {
 
 class ChFsiTerrainWindow::Impl {
   public:
-    Impl(ChFsiFluidSystemSPH& system, const Config& cfg, const ChVector3d& position) : sph(system), config(cfg) {
+    Impl(ChFsiFluidSystemSPH& system, const Config& cfg, const ChVector3d& position)
+        : sph(system), config(cfg), cache(cfg.host_cache_bytes, cfg.cache_directory) {
         auto& mgr = *sph.m_data_mgr;
         const auto& p = sph.GetParams();
         int cells = cfg.tile_cells;
@@ -468,6 +473,7 @@ class ChFsiTerrainWindow::Impl {
             throw std::out_of_range("Move the streaming window at most one tile per axis per step.");
         Check(gpuStreamSynchronize(transfer.stream));
         prepared = center;
+        staged = true;
         strip.clear();
         // Only the leading edges change. On a diagonal, include the shared corner once.
         Tile shift = target - center;
@@ -478,25 +484,36 @@ class ChFsiTerrainWindow::Impl {
             if (shift.y && (!shift.x || i != shift.x * r))
                 strip.push_back({target.x + i, target.y + shift.y * r});
         }
+        cache.Prefetch(strip);
         for (size_t j = 0; j < strip.size(); ++j) {
             auto col = j * grid.columns;
-            auto offset = j * grid.soil;
             Sample(strip[j], heights.host + col);
             size_t size = grid.columns * sizeof(Real);
             Check(gpuMemcpyAsync(heights.device + col, heights.host + col, size, gpuMemcpyHostToDevice, transfer.stream));
             stats.uploaded_bytes += size;
-            auto found = cache.find(strip[j]);
-            if (found != cache.end()) {
-                Decode(found->second.first, staging.host + offset, grid.soil);
-                size = grid.soil * sizeof(State);
+        }
+        prepared = target;
+        staged = false;
+        if (cache.Ready())
+            Stage();
+    }
+
+    // Submit GPU copies on the simulation thread as soon as the predicted disk reads finish.
+    void Stage() {
+        for (size_t j = 0; j < strip.size(); ++j) {
+            auto offset = j * grid.soil;
+            if (const auto* payload = cache.Find(strip[j])) {
+                Decode(*payload, staging.host + offset, grid.soil);
+                size_t size = grid.soil * sizeof(State);
                 Check(gpuMemcpyAsync(staging.device + offset, staging.host + offset, size, gpuMemcpyHostToDevice, transfer.stream));
                 stats.uploaded_bytes += size;
             } else {
+                auto col = j * grid.columns;
                 Generate<<<(grid.soil + 255) / 256, 256, 0, transfer.stream>>>(grid, Raw(profile), heights.device + col, staging.device + offset);
                 Check(gpuGetLastError());
             }
         }
-        prepared = target;
+        staged = true;
     }
 
     void Exchange(Tile target, double available) {
@@ -521,6 +538,10 @@ class ChFsiTerrainWindow::Impl {
                 throw std::runtime_error("Evicted soil would overlap the resident halo. Increase the tile size or window width.");
         }
 
+        if (!staged) {
+            cache.Wait();
+            Stage();
+        }
         // Once uploads finish, reuse their pinned host storage for dirty tiles.
         Check(gpuStreamSynchronize(transfer.stream));
         for (size_t j = 0; j < strip.size(); ++j) {
@@ -533,18 +554,10 @@ class ChFsiTerrainWindow::Impl {
         }
         Check(gpuStreamSynchronize(transfer.stream));
 
-        // Allocate cache entries before overwriting any resident state.
-        decltype(cache) evicted;
-        decltype(overhangs) evicted_overhangs;
-        size_t added_bytes = 0;
+        std::list<SphTerrainCache::Entry> evicted;
         for (size_t j = 0; j < strip.size(); ++j) {
-            if (!flags.host[j])
-                continue;
-            auto payload = Encode(staging.host + j * grid.soil, grid.soil);
-            added_bytes += payload.size();
-            unsigned int overhang = flags.host[j] - 1;
-            evicted_overhangs.insert(overhang);
-            evicted.emplace(slots[Slot(strip[j])], std::make_pair(std::move(payload), overhang));
+            if (flags.host[j])
+                evicted.push_back({slots[Slot(strip[j])], Encode(staging.host + j * grid.soil, grid.soil), flags.host[j] - 1});
         }
 
         exchange_incomplete = true;
@@ -557,24 +570,14 @@ class ChFsiTerrainWindow::Impl {
             Check(gpuGetLastError());
         }
         Check(gpuStreamSynchronize(0));
-        cache.merge(evicted);
-        overhangs.merge(evicted_overhangs);
-        stats.cached_bytes += added_bytes;
+        size_t restored = cache.Commit(strip, std::move(evicted));
+        stats.restored += restored;
+        stats.generated += strip.size() - restored;
         if (prefetched)
             stats.prefetched += strip.size();
-        for (size_t j = 0; j < strip.size(); ++j) {
-            int slot = Slot(strip[j]);
-            auto it = cache.find(strip[j]);
-            if (it == cache.end()) {
-                ++stats.generated;
-            } else {
-                stats.cached_bytes -= it->second.first.size();
-                overhangs.erase(overhangs.find(it->second.second));
-                cache.erase(it);
-                ++stats.restored;
-            }
-            slots[slot] = strip[j];
-        }
+        for (auto tile : strip)
+            slots[Slot(tile)] = tile;
+
         // Parallel coupling uses the already-loaded rigid markers before the next state exchange.
         mgr.terrain_origin = Origin(target);
         auto& pos = mgr.fsiBodyState_H->pos;
@@ -583,7 +586,11 @@ class ChFsiTerrainWindow::Impl {
         thrust::copy(pos.begin(), pos.end(), mgr.fsiBodyState_D->pos.begin());
         sph.m_bce_mgr->UpdateBodyMarkerStateInitial();
 
-        stats.cached_tiles = cache.size();
+        stats.cached_tiles = cache.Size();
+        stats.cached_bytes = cache.MemoryBytes();
+        stats.disk_tiles = cache.DiskTiles();
+        stats.disk_bytes = cache.DiskBytes();
+        stats.disk_restores = cache.DiskRestores();
         ++stats.shifts;
         center = prepared = target;
         soil_bounds = Bounds(center);
@@ -603,6 +610,8 @@ class ChFsiTerrainWindow::Impl {
         if (mgr.has_ad || mgr.countersH->numFsiNodes1D || mgr.countersH->numFsiNodes2D || mgr.countersH->numFluidMarkers != unsigned(grid.total_soil) ||
             mgr.countersH->numBoundaryMarkers != unsigned(grid.wall * slots.size()) || !mgr.active_radius || sph.ActiveDomainsSuspended())
             throw std::logic_error("Streaming requires an isolated CRM bed with rigid active cylinders only.");
+        if (cache.Ready() && !staged)
+            Stage();
         Tile next = Index(pos);
         double margin = mgr.active_radius + 2 * p.h_multiplier * p.h;
         double available = pitch;
@@ -612,8 +621,7 @@ class ChFsiTerrainWindow::Impl {
             double gap = std::min({q.x() - box.min.x(), box.max.x() - q.x(), q.y() - box.min.y(), box.max.y() - q.y()});
             available = std::min(available, gap - margin);
         }
-        // The largest cached overhang bounds every nonresident marker. No scan of the host map is needed.
-        if (available < 0 || (!overhangs.empty() && *overhangs.rbegin() * double(grid.dx) > available))
+        if (cache.MaxOverhang() * double(grid.dx) > available)
             throw std::out_of_range("Window too small for the wheel footprints, halo and cached soil overhang.");
         if (!(center == next)) {
             Exchange(next, available);
@@ -639,8 +647,8 @@ class ChFsiTerrainWindow::Impl {
     Tile first, center, prepared;
     Stats stats;
     std::vector<Tile> slots, strip;
-    std::map<Tile, std::pair<Payload, unsigned int>> cache;
-    std::multiset<unsigned int> overhangs;
+    SphTerrainCache cache;
+    bool staged = true;
     thrust::device_vector<Real> resident_heights;
     thrust::device_vector<State> profile;
     thrust::device_vector<Anchor> anchors;
