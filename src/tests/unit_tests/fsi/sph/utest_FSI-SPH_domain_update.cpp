@@ -131,9 +131,12 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
         body->SetPos(start + ChVector3d(-i * dx * config.tile_cells, i * dx * config.tile_cells, 0));
         window.Synchronize(body->GetPos());
         if (i == 5) {
-            auto cache = window.GetStats();
-            Check("evicted soil respects the RAM budget", cache.cached_bytes <= config.host_cache_bytes &&
-                  (disk_only ? cache.disk_tiles == cache.cached_tiles && cache.disk_bytes > 0 : cache.disk_tiles == 0 && cache.cached_bytes > 0));
+            const auto cache = window.GetStats();
+            Check("evicted soil respects the RAM budget", cache.cached_bytes <= config.host_cache_bytes);
+            if (disk_only)
+                Check("changed tiles spill to disk", cache.disk_tiles == cache.cached_tiles && cache.disk_bytes > 0);
+            else
+                Check("changed tiles fit in memory", cache.disk_tiles == 0 && cache.cached_bytes > 0);
         }
         for (const auto& center : {sph->GetComputationalDomain().Center(), fsi.GetComputationalDomain().Center(), fsi.GetSPHBoundingBox().Center()}) {
             bounds_follow &= std::abs(center.x() - body->GetPos().x() + offset) < 1e-10 && std::abs(center.y() - body->GetPos().y() - offset) < 1e-10;

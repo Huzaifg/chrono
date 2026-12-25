@@ -33,7 +33,9 @@ class SphTerrainCache {
         bool operator==(Tile b) const { return x == b.x && y == b.y; }
         bool operator<(Tile b) const { return x == b.x ? y < b.y : x < b.x; }
     };
+
     using Payload = std::vector<unsigned char>;
+
     struct Entry {
         Tile tile;
         Payload bytes;
@@ -49,17 +51,19 @@ class SphTerrainCache {
     void Prefetch(const std::vector<Tile>& strip);
     bool Ready();
     void Wait();
-    const Payload* Find(Tile tile) const;  ///< after Wait, nullptr means undisturbed soil
+
+    /// Look up a tile after Wait(). A miss means undisturbed soil.
+    const Payload* Find(Tile tile) const;
 
     /// Consume the installed strip and move the oldest evictions to disk.
     size_t Commit(const std::vector<Tile>& strip, std::list<Entry> evicted);
 
-    unsigned int MaxOverhang() const { return overhangs.empty() ? 0 : overhangs.rbegin()->first; }
-    size_t Size() const { return recent.size() + disk_tiles; }
-    size_t MemoryBytes() const { return memory_bytes; }
-    size_t DiskTiles() const { return disk_tiles; }
-    size_t DiskBytes() const { return disk_bytes; }
-    size_t DiskRestores() const { return disk_restores; }
+    unsigned int MaxOverhang() const { return m_overhangs.empty() ? 0 : m_overhangs.rbegin()->first; }
+    size_t Size() const { return m_recent.size() + m_disk_tiles; }
+    size_t MemoryBytes() const { return m_memory_bytes; }
+    size_t DiskTiles() const { return m_disk_tiles; }
+    size_t DiskBytes() const { return m_disk_bytes; }
+    size_t DiskRestores() const { return m_disk_restores; }
 
   private:
     void CreateDirectory();
@@ -68,20 +72,21 @@ class SphTerrainCache {
     void Write(const Entry& entry) const;
     void RemoveOverhang(unsigned int distance);
 
-    size_t budget;
-    std::filesystem::path parent;
-    std::filesystem::path directory;
-    std::list<Entry> recent;
-    std::map<Tile, std::list<Entry>::iterator> index;
-    std::map<Tile, Entry> incoming;
-    std::map<unsigned int, size_t> overhangs;  // at most one counter per particle spacing
-    size_t memory_bytes = 0;
-    size_t disk_tiles = 0;
-    size_t disk_bytes = 0;
-    size_t disk_restores = 0;
-    Tile low{}, high{};
-    size_t largest_payload = 0;
-    std::shared_future<void> io;
+    const size_t m_budget;
+    const std::filesystem::path m_parent;
+    std::filesystem::path m_directory;
+    std::list<Entry> m_recent;
+    std::map<Tile, std::list<Entry>::iterator> m_index;
+    std::map<Tile, Entry> m_incoming;
+    std::map<unsigned int, size_t> m_overhangs;  // at most one counter per particle spacing
+    size_t m_memory_bytes = 0;
+    size_t m_disk_tiles = 0;
+    size_t m_disk_bytes = 0;
+    size_t m_disk_restores = 0;
+    Tile m_low{};
+    Tile m_high{};
+    size_t m_largest_payload = 0;
+    std::shared_future<void> m_io;  // One read or write batch at a time.
 };
 
 }  // namespace sph

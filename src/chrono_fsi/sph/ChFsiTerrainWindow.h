@@ -44,8 +44,13 @@ class CH_FSI_API ChFsiTerrainWindow {
         double max_height = 0;     ///< maximum surface elevation in meters
         double clearance = 1;      ///< vertical space above max_height for solids and displaced soil, in meters
         std::function<double(double, double)> height;  ///< deterministic surface z(x,y) in meters, flat zero by default
-        size_t host_cache_bytes = 128 * 1024 * 1024;  ///< RAM budget for compressed tiles, excluding transfer buffers. Zero spills all changed tiles.
-        /// Existing scratch directory on disk. Defaults to the system temp directory. Each window removes its own files on destruction.
+
+        /// Limit retained compressed tile data. Zero spills every changed tile to disk.
+        /// Transfer buffers, metadata and pending I/O use additional memory.
+        size_t host_cache_bytes = 128 * 1024 * 1024;
+
+        /// Existing scratch directory, or empty for the system temp directory.
+        /// The window owns and removes its private subdirectory. Leave it intact during the run.
         std::string cache_directory;
     };
 
@@ -55,7 +60,7 @@ class CH_FSI_API ChFsiTerrainWindow {
         size_t restored = 0;          ///< previously evicted tiles restored
         size_t prefetched = 0;        ///< incoming tiles staged ahead of a shift and used
         size_t cached_tiles = 0;      ///< changed tiles outside the window, including disk
-        size_t cached_bytes = 0;      ///< compressed payload retained in RAM
+        size_t cached_bytes = 0;      ///< allocated capacity of retained payloads in RAM
         size_t uploaded_bytes = 0;    ///< streamed height samples and returning particle states
         size_t downloaded_bytes = 0;  ///< evicted particle states
         size_t disk_tiles = 0;        ///< cached tiles assigned to disk, including pending writes
