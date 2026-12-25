@@ -109,6 +109,13 @@ struct Anchor {
     Tile frame;
 };
 
+// One vertical datum per material tile. Only the projection onto the solver frame changes.
+struct Elevation {
+    double datum = 0;
+    double low = 0;
+    double high = 0;
+};
+
 struct Arrays {
     Real4* pos;
     Real3* vel;
@@ -117,6 +124,13 @@ struct Arrays {
     Real3* shear;
     Real3* history;
     Anchor* anchors;
+    Real* local_z;
+
+    // Preserve the tile-local value when a handoff is the only source of rounding.
+    __device__ Real CaptureZ(int i, Real z, Real offset) const {
+        Real previous = local_z[i];
+        return z == previous + offset ? previous : z - offset;
+    }
 
     __device__ State Read(int i) const { return {pos[i], vel[i], rho[i], diag[i], shear[i], history[i], {0, 0}}; }
     __device__ void Write(int i, const State& s) {
@@ -177,7 +191,7 @@ struct Grid {
 
 // The ring is addressed in original marker order. Rebuild retained soil and bottom positions
 // directly in the new frame, without shifting the cached or prefetched states.
-__global__ void Rebase(Grid grid, Arrays data, int center_slot, Tile shift) {
+__global__ void Rebase(Grid grid, Arrays data, int center_slot, Tile shift, const Real* offsets, const Real* heights) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= grid.total_soil + grid.side * grid.side * grid.wall)
         return;
@@ -198,6 +212,19 @@ __global__ void Rebase(Grid grid, Arrays data, int center_slot, Tile shift) {
         int col = (i - grid.total_soil) % grid.columns;
         anchor = {grid.Coordinate(col % grid.cells), grid.Coordinate(col / grid.cells), {0, 0}};
     }
+    if (data.local_z) {
+        Real offset = offsets[slot];
+        Real z;
+        if (soil) {
+            z = data.CaptureZ(i, pos.z, offset);
+            data.local_z[i] = z;
+        } else {
+            int wall = (i - grid.total_soil) % grid.wall;
+            int k = grid.layers + wall / grid.columns;
+            z = heights[slot * grid.columns + wall % grid.columns] - (Real(k) + Real(0.5)) * grid.dx;
+        }
+        pos.z = z + offsets[grid.side * grid.side + slot];
+    }
     data.pos[i] = grid.Project(pos, anchor, next);
 }
 
@@ -207,7 +234,7 @@ __global__ void Generate(Grid grid, const State* profile, const Real* heights, S
         incoming[i] = grid.Initial(i, profile, heights);
 }
 
-__global__ void Pack(Grid grid, Tile relative, int slot, Arrays data, const State* profile, const Real* heights, State* outgoing, unsigned int* flags) {
+__global__ void Pack(Grid grid, Tile relative, int slot, Arrays data, const State* profile, const Real* heights, State* outgoing, unsigned int* flags, Real z_offset) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= grid.soil)
         return;
@@ -217,6 +244,8 @@ __global__ void Pack(Grid grid, Tile relative, int slot, Arrays data, const Stat
     s.pos.x = anchor.x;
     s.pos.y = anchor.y;
     s.frame = anchor.frame;
+    if (data.local_z)
+        s.pos.z = data.CaptureZ(index, s.pos.z, z_offset);
     State initial = grid.Initial(i, profile, heights + slot * grid.columns);
     outgoing[i] = s;
     const auto a = reinterpret_cast<const unsigned char*>(&s);
@@ -235,7 +264,7 @@ __global__ void Pack(Grid grid, Tile relative, int slot, Arrays data, const Stat
     }
 }
 
-__global__ void Install(Grid grid, Tile relative, int slot, Arrays data, const State* profile, const Real* heights, Real* resident_heights, const State* incoming) {
+__global__ void Install(Grid grid, Tile relative, int slot, Arrays data, const State* profile, const Real* heights, Real* resident_heights, const State* incoming, Real z_offset) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < grid.columns)
         resident_heights[slot * grid.columns + i] = heights[i];
@@ -244,6 +273,11 @@ __global__ void Install(Grid grid, Tile relative, int slot, Arrays data, const S
     State s = i < grid.soil ? incoming[i] : grid.Initial(i, profile, heights);
     Anchor anchor{s.pos.x, s.pos.y, s.frame};
     s.pos = grid.Project(s.pos, anchor, relative);
+    if (data.local_z) {
+        if (i < grid.soil)
+            data.local_z[slot * grid.soil + i] = s.pos.z;
+        s.pos.z += z_offset;
+    }
     if (i < grid.soil) {
         data.anchors[slot * grid.soil + i] = anchor;
         data.Write(slot * grid.soil + i, s);
@@ -343,10 +377,9 @@ class ChFsiTerrainWindow::Impl {
             throw std::invalid_argument("Configure CRM and a positive active cylinder on an empty SPH system first.");
         if (sph.ActiveDomainsSuspended() || p.use_init_pressure || p.d0 <= 0 || !std::isfinite(p.d0))
             throw std::invalid_argument("Streaming requires positive spacing, enabled active domains and depth-based initialization.");
-        if (cells < 1 || n < 3 || n % 2 == 0 || cfg.layers < 1 || bottom < 1 ||
-            double(cells) * cells * n * n * (double(cfg.layers) + bottom) > std::numeric_limits<int>::max() ||
-            !std::isfinite(cfg.min_height) || !std::isfinite(cfg.max_height) || cfg.max_height < cfg.min_height ||
-            cfg.clearance <= 0 || !std::isfinite(cfg.clearance))
+        if (cells < 1 || n < 3 || n % 2 == 0 || cfg.layers < 1 || bottom < 1 || double(cells) * cells * n * n * (double(cfg.layers) + bottom) > std::numeric_limits<int>::max() ||
+            !std::isfinite(cfg.min_height) || !std::isfinite(cfg.max_height) || cfg.max_height < cfg.min_height || cfg.vertical_origin_step < 0 ||
+            !std::isfinite(cfg.vertical_origin_step) || cfg.clearance <= 0 || !std::isfinite(cfg.clearance))
             throw std::invalid_argument("Invalid CRM streaming window dimensions.");
         int columns = cells * cells;
         grid = {cells, cfg.layers, bottom, columns, columns * cfg.layers, columns * bottom, n * n * columns * cfg.layers, n, p.d0};
@@ -361,13 +394,22 @@ class ChFsiTerrainWindow::Impl {
         flags.Allocate(capacity);
         strip.reserve(capacity);
         slots.resize(n * n);
+        elevations.resize(n * n);
+        next_elevations.resize(n * n);
+        std::vector<Real> initial_z;
+        if (cfg.vertical_origin_step > 0) {
+            initial_z.resize(grid.total_soil);
+            offsets.Allocate(2 * n * n);
+        }
         std::vector<Real> levels(n * n * columns);
         for (int i = 0; i < n * n; ++i) {
             Tile tile{center.x + i % n - n / 2, center.y + i / n - n / 2};
             int slot = Slot(tile);
             slots[slot] = tile;
-            Sample(tile, levels.data() + slot * columns);
+            elevations[slot] = Sample(tile, levels.data() + slot * columns);
         }
+        current_z = elevations[Slot(center)].datum;
+        ValidateRelief(elevations, current_z);
         resident_heights.assign(levels.begin(), levels.end());
         // Use the same pressure initialization as a static bed. Keep one depth profile for all future tiles.
         std::vector<DepthPressurePropertiesCallback> props;
@@ -379,8 +421,8 @@ class ChFsiTerrainWindow::Impl {
         // Build the local search grid before enabling the world-to-window conversion.
         // Adding and then subtracting a distant origin can change which side of a cell face a marker occupies.
         sph.SetComputationalDomain(Domain(), BC_NONE);
-        mgr.terrain_origin = Origin(center);
-        soil_bounds = Bounds(center);
+        mgr.terrain_origin = Origin(center, current_z);
+        soil_bounds = Bounds(center, current_z);
         domain = sph.GetComputationalDomain();
         std::vector<Anchor> initial(grid.total_soil);
         for (int pass = 0; pass < 2; ++pass) {
@@ -390,6 +432,11 @@ class ChFsiTerrainWindow::Impl {
                     int col = i % columns;
                     int k = i / columns + (pass ? cfg.layers : 0);
                     Real z = levels[slot * columns + col] - (Real(k) + Real(0.5)) * grid.dx;
+                    if (cfg.vertical_origin_step > 0) {
+                        if (!pass)
+                            initial_z[slot * grid.soil + i] = z;
+                        z += Real(elevations[slot].datum - current_z);
+                    }
                     Anchor anchor{grid.Coordinate(col % cells), grid.Coordinate(col / cells), {0, 0}};
                     Real3 pos = mR3(grid.Translate(anchor.x, relative.x), grid.Translate(anchor.y, relative.y), z);
                     if (pass) {
@@ -403,6 +450,7 @@ class ChFsiTerrainWindow::Impl {
             }
         }
         anchors.assign(initial.begin(), initial.end());
+        local_z.assign(initial_z.begin(), initial_z.end());
         const auto& h = *mgr.sphMarkers_H;
         std::vector<State> column;
         column.reserve(cfg.layers + bottom);
@@ -422,6 +470,7 @@ class ChFsiTerrainWindow::Impl {
     size_t GetDeviceBytes() const {
         size_t capacity = 2 * grid.side - 1;
         size_t staging_bytes = capacity * (grid.soil * sizeof(State) + grid.columns * sizeof(Real) + sizeof(unsigned int));
+        staging_bytes += (local_z.capacity() + (offsets.device ? 2 * slots.size() : 0)) * sizeof(Real);
         return staging_bytes + (outgoing.capacity() + profile.capacity()) * sizeof(State) + anchors.capacity() * sizeof(Anchor) + resident_heights.capacity() * sizeof(Real);
     }
 
@@ -441,13 +490,20 @@ class ChFsiTerrainWindow::Impl {
         return ((t.y % n - first.y % n + 2 * n) % n) * n + (t.x % n - first.x % n + 2 * n) % n;
     }
 
-    ChAABB Bounds(Tile t) const {
+    ChAABB Bounds(Tile t, double z = 0) const {
         double half = 0.5 * config.tiles_per_side * pitch;
-        return ChAABB(ChVector3d(t.x * pitch - half, t.y * pitch - half, config.min_height - grid.layers * double(grid.dx)),
-                      ChVector3d(t.x * pitch + half, t.y * pitch + half, config.max_height));
+        return ChAABB(ChVector3d(t.x * pitch - half, t.y * pitch - half, z + config.min_height - grid.layers * double(grid.dx)),
+                      ChVector3d(t.x * pitch + half, t.y * pitch + half, z + config.max_height));
     }
 
-    ChVector3d Origin(Tile t) const { return ChVector3d(t.x * pitch, t.y * pitch, 0); }
+    ChVector3d Origin(Tile t, double z) const { return ChVector3d(t.x * pitch, t.y * pitch, z); }
+
+    void ValidateRelief(const std::vector<Elevation>& tiles, double z) const {
+        for (const auto& e : tiles) {
+            if (e.low - z < config.min_height || e.high - z > config.max_height)
+                throw std::out_of_range("Terrain surface outside the vertical window.");
+        }
+    }
 
     ChAABB Domain() const {
         auto box = Bounds({0, 0});
@@ -457,15 +513,25 @@ class ChFsiTerrainWindow::Impl {
         return box;
     }
 
-    void Sample(Tile t, Real* dst) const {
+    Elevation Sample(Tile t, Real* dst) const {
+        Elevation e;
+        const double step = config.vertical_origin_step;
+        if (step > 0 && config.height) {
+            e.datum = std::round(config.height(t.x * pitch, t.y * pitch) / step) * step;
+            if (!std::isfinite(e.datum))
+                throw std::out_of_range("Invalid terrain datum.");
+        }
         for (int i = 0; i < grid.columns; ++i) {
             double x = t.x * pitch + (i % grid.cells + 0.5 - 0.5 * grid.cells) * spacing;
             double y = t.y * pitch + (i / grid.cells + 0.5 - 0.5 * grid.cells) * spacing;
             double z = config.height ? config.height(x, y) : 0;
-            if (!std::isfinite(z) || z < config.min_height || z > config.max_height)
-                throw std::out_of_range("Terrain surface outside declared elevation range.");
-            dst[i] = Real(z);
+            if (!std::isfinite(z) || !std::isfinite(Real(z - e.datum)))
+                throw std::out_of_range("Invalid terrain sample.");
+            e.low = i ? std::min(e.low, z) : z;
+            e.high = i ? std::max(e.high, z) : z;
+            dst[i] = Real(z - e.datum);
         }
+        return e;
     }
 
     void Prepare(Tile target) {
@@ -485,9 +551,10 @@ class ChFsiTerrainWindow::Impl {
                 strip.push_back({target.x + i, target.y + shift.y * r});
         }
         cache.Prefetch(strip);
+        next_elevations = elevations;
         for (size_t j = 0; j < strip.size(); ++j) {
             auto col = j * grid.columns;
-            Sample(strip[j], heights.host + col);
+            next_elevations[Slot(strip[j])] = Sample(strip[j], heights.host + col);
             size_t size = grid.columns * sizeof(Real);
             Check(gpuMemcpyAsync(heights.device + col, heights.host + col, size, gpuMemcpyHostToDevice, transfer.stream));
             stats.uploaded_bytes += size;
@@ -519,17 +586,30 @@ class ChFsiTerrainWindow::Impl {
     void Exchange(Tile target, double available) {
         auto& mgr = *sph.m_data_mgr;
         auto& d = *mgr.sphMarkers_D;
-        Arrays arrays{Raw(d.posRadD), Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD), Raw(d.tauXyXzYzD), Raw(d.pcEvSvD), Raw(anchors)};
+        Arrays arrays{Raw(d.posRadD),    Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD),
+                      Raw(d.tauXyXzYzD), Raw(d.pcEvSvD), Raw(anchors),      local_z.empty() ? nullptr : Raw(local_z)};
         sph.SynchronizeCopyStream();
         bool prefetched = prepared == target;
         if (!prefetched)
             Prepare(target);
 
+        double next_z = next_elevations[Slot(target)].datum;
+        ValidateRelief(next_elevations, next_z);
+        if (offsets.device) {
+            for (size_t j = 0; j < slots.size(); ++j) {
+                offsets.host[j] = Real(elevations[j].datum - current_z);
+                offsets.host[slots.size() + j] = Real(next_elevations[j].datum - next_z);
+            }
+            size_t bytes = 2 * slots.size() * sizeof(Real);
+            Check(gpuMemcpy(offsets.device, offsets.host, bytes, gpuMemcpyHostToDevice));
+            stats.uploaded_bytes += bytes;
+        }
+
         Check(gpuMemset(flags.device, 0, strip.size() * sizeof(unsigned int)));
         for (size_t j = 0; j < strip.size(); ++j) {
             int slot = Slot(strip[j]);
-            Pack<<<(grid.soil + 255) / 256, 256>>>(grid, slots[slot] - center, slot, arrays, Raw(profile), Raw(resident_heights),
-                                                   Raw(outgoing) + j * grid.soil, flags.device + j);
+            Pack<<<(grid.soil + 255) / 256, 256>>>(grid, slots[slot] - center, slot, arrays, Raw(profile), Raw(resident_heights), Raw(outgoing) + j * grid.soil, flags.device + j,
+                                                   Real(elevations[slot].datum - current_z));
             Check(gpuGetLastError());
         }
         Check(gpuMemcpy(flags.host, flags.device, strip.size() * sizeof(unsigned int), gpuMemcpyDeviceToHost));
@@ -562,11 +642,11 @@ class ChFsiTerrainWindow::Impl {
 
         exchange_incomplete = true;
         unsigned int count = grid.total_soil + grid.side * grid.side * grid.wall;
-        Rebase<<<(count + 255) / 256, 256>>>(grid, arrays, Slot(center), target - center);
+        Rebase<<<(count + 255) / 256, 256>>>(grid, arrays, Slot(center), target - center, offsets.device, Raw(resident_heights));
         Check(gpuGetLastError());
         for (size_t j = 0; j < strip.size(); ++j) {
             Install<<<(grid.soil + grid.wall + 255) / 256, 256>>>(grid, strip[j] - target, Slot(strip[j]), arrays, Raw(profile), heights.device + j * grid.columns,
-                                                               Raw(resident_heights), staging.device + j * grid.soil);
+                                                                  Raw(resident_heights), staging.device + j * grid.soil, Real(next_elevations[Slot(strip[j])].datum - next_z));
             Check(gpuGetLastError());
         }
         Check(gpuStreamSynchronize(0));
@@ -579,7 +659,9 @@ class ChFsiTerrainWindow::Impl {
             slots[Slot(tile)] = tile;
 
         // Parallel coupling uses the already-loaded rigid markers before the next state exchange.
-        mgr.terrain_origin = Origin(target);
+        current_z = next_z;
+        elevations.swap(next_elevations);
+        mgr.terrain_origin = Origin(target, current_z);
         auto& pos = mgr.fsiBodyState_H->pos;
         for (size_t i = 0; i < sph.m_bodies.size(); ++i)
             pos[i] = ToReal3(sph.m_bodies[i].fsi_body->body->GetPos() - mgr.terrain_origin);
@@ -593,7 +675,7 @@ class ChFsiTerrainWindow::Impl {
         stats.disk_restores = cache.DiskRestores();
         ++stats.shifts;
         center = prepared = target;
-        soil_bounds = Bounds(center);
+        soil_bounds = Bounds(center, current_z);
         domain = sph.GetComputationalDomain();
         strip.clear();
         sph.m_force_proximity_search = true;
@@ -647,6 +729,10 @@ class ChFsiTerrainWindow::Impl {
     Tile first, center, prepared;
     Stats stats;
     std::vector<Tile> slots, strip;
+    std::vector<Elevation> elevations, next_elevations;
+    double current_z = 0;
+    Staging<Real> offsets;
+    thrust::device_vector<Real> local_z;
     SphTerrainCache cache;
     bool staged = true;
     thrust::device_vector<Real> resident_heights;

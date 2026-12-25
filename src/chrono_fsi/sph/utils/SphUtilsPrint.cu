@@ -200,7 +200,7 @@ static std::ostream& WritePosition(std::ostream& out, const Point& p, const ChVe
     if (origin == VNULL)
         return out << p.x << delim << p.y << delim << p.z;
     auto precision = out.precision(std::numeric_limits<double>::max_digits10);
-    out << origin.x() + p.x << delim << origin.y() + p.y << delim << p.z;
+    out << origin.x() + p.x << delim << origin.y() + p.y << delim << origin.z() + p.z;
     out.precision(precision);
     return out;
 }

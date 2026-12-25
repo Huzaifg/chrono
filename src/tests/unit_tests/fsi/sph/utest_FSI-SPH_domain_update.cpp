@@ -103,10 +103,13 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
     config.tile_cells = 8;
     config.tiles_per_side = 5;
     config.layers = 6;
-    config.max_height = dx;
+    const double rise = origin.z() == 0 ? dx : 0.03125;
+    config.vertical_origin_step = origin.z() == 0 ? 0 : rise;
+    config.min_height = -config.vertical_origin_step;
+    config.max_height = rise;
     if (disk_only)
         config.host_cache_bytes = 0;
-    config.height = [dx, origin](double x, double y) { return x - origin.x() < -0.2 || y - origin.y() > 0.2 ? dx : 0; };
+    config.height = [rise, origin](double x, double y) { return origin.z() + (x - origin.x() < -0.2 || y - origin.y() > 0.2 ? rise : 0); };
     auto& window = fsi.ConstructStreamingPatch(config, body);
     size_t side = config.tiles_per_side * config.tile_cells;
     Check("resident counts before initialization",
@@ -130,6 +133,8 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
     for (int i : {1, 2, 3, 4, 5, 4, 3, 2, 1, 0}) {
         body->SetPos(start + ChVector3d(-i * dx * config.tile_cells, i * dx * config.tile_cells, 0));
         window.Synchronize(body->GetPos());
+        const double z = origin.z() + (i >= 2 ? config.vertical_origin_step : 0);
+        bounds_follow &= window.GetSoilBounds().max.z() == z + config.max_height;
         if (i == 5) {
             const auto cache = window.GetStats();
             Check("evicted soil respects the RAM budget", cache.cached_bytes <= config.host_cache_bytes);
@@ -154,6 +159,7 @@ int main(int argc, char* argv[]) {
     auto near_vel = TestStreamingPatch(VNULL, false);
     auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0), true);
     Check("translation preserves the resumed soil velocity field", near_vel == far_vel);
+    TestStreamingPatch(ChVector3d(40000, -40000, 5225.5), true);
     ChSystemSMC sysMBS;
     ChFsiProblemCartesian fsi(initial_spacing, &sysMBS);
     fsi.SetVerbose(false);
