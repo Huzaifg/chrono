@@ -103,6 +103,8 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
     fsi.AddRigidBodySphere(body, VNULL, 0.03, false);
     fsi.SetActiveDomainCylinder(0.09);
     ChFsiTerrainWindow::Config config;
+    if (mode == Ownership::LAZY)
+        fsi.GetFsiSystemSPH()->SetCouplingScheme(ChFsiSystem::CouplingScheme::SEQUENTIAL);
     config.ownership = mode;
     config.extra_particles = 384;
     config.tile_cells = 8;

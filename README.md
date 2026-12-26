@@ -12,6 +12,12 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Moving soil across CRM tiles · [PR #5](https://github.com/Huzaifg/chrono/pull/5)
+
+- Set `ownership` to `ChFsiTerrainWindow::Ownership::LAZY` to push soil across tile boundaries.
+- Each window shift reuses vacated particle slots. Set `extra_particles` to accommodate piles that increase the resident count.
+- Revisiting a tile restores the displaced soil, including piles and empty excavations.
+
 ### Vertical floating origin for CRM terrain · [PR #4](https://github.com/Huzaifg/chrono/pull/4)
 
 - Set `vertical_origin_step` to follow changes in elevation while keeping the GPU search grid compact.

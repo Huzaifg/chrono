@@ -21,7 +21,6 @@
 #include <limits>
 #include <list>
 #include <memory>
-#include <numeric>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -70,17 +69,24 @@ template <class T>
 struct Staging {
     T* host = nullptr;
     T* device = nullptr;
+    size_t capacity = 0;
     Staging() = default;
     Staging(const Staging&) = delete;
     Staging& operator=(const Staging&) = delete;
 
-    void Allocate(size_t count) {
-        Check(gpuMalloc(&device, count * sizeof(T)));
+    void Reserve(size_t count) {
+        if (count <= capacity)
+            return;
+        Staging next;
+        Check(gpuMalloc(&next.device, count * sizeof(T)));
 #if defined(__HIPCC__)
-        Check(hipHostMalloc(reinterpret_cast<void**>(&host), count * sizeof(T)));
+        Check(hipHostMalloc(reinterpret_cast<void**>(&next.host), count * sizeof(T)));
 #else
-        Check(cudaMallocHost(reinterpret_cast<void**>(&host), count * sizeof(T)));
+        Check(cudaMallocHost(reinterpret_cast<void**>(&next.host), count * sizeof(T)));
 #endif
+        std::swap(host, next.host);
+        std::swap(device, next.device);
+        capacity = count;
     }
     ~Staging() {
         if (device)
@@ -402,15 +408,15 @@ class ChFsiTerrainWindow::Impl {
         int capacity = 2 * n - 1;
         stats.peak_particles = grid.total_soil;
         if (config.ownership == Ownership::MATERIAL) {
-            staging.Allocate(size_t(capacity) * grid.soil);
+            flags.Reserve(capacity);
+            staging.Reserve(size_t(capacity) * grid.soil);
             outgoing.resize(size_t(capacity) * grid.soil);
         } else {
             if (config.extra_particles > size_t(INT_MAX) - grid.total_soil - size_t(n) * n * grid.wall)
                 throw std::overflow_error("CRM spatial capacity exceeds the marker index range.");
             spatial = std::make_unique<SpatialTransfer>(grid, config);
         }
-        heights.Allocate(size_t(capacity) * columns);
-        flags.Allocate(capacity);
+        heights.Reserve(size_t(capacity) * columns);
         strip.reserve(capacity);
         slots.resize(n * n);
         elevations.resize(n * n);
@@ -418,7 +424,8 @@ class ChFsiTerrainWindow::Impl {
         std::vector<Real> initial_z;
         if (cfg.vertical_origin_step > 0) {
             initial_z.resize(grid.total_soil);
-            offsets.Allocate(2 * n * n);
+            if (!spatial)
+                offsets.Reserve(2 * n * n);
         }
         std::vector<Real> levels(n * n * columns);
         for (int i = 0; i < n * n; ++i) {
@@ -498,10 +505,9 @@ class ChFsiTerrainWindow::Impl {
     ~Impl() { gpuStreamSynchronize(transfer.stream); }
 
     size_t GetDeviceBytes() const {
-        size_t capacity = 2 * grid.side - 1;
-        size_t staging_bytes = capacity * (grid.columns * sizeof(Real) + sizeof(unsigned int));
-        staging_bytes += spatial ? spatial->Bytes() : capacity * grid.soil * sizeof(State);
-        staging_bytes += (local_z.capacity() + (offsets.device ? 2 * slots.size() : 0)) * sizeof(Real);
+        size_t staging_bytes = heights.capacity * sizeof(Real) + flags.capacity * sizeof(unsigned int);
+        staging_bytes += spatial ? spatial->Bytes() : staging.capacity * sizeof(State);
+        staging_bytes += (local_z.capacity() + offsets.capacity) * sizeof(Real);
         return staging_bytes + (outgoing.capacity() + profile.capacity()) * sizeof(State) + anchors.capacity() * sizeof(Anchor) + resident_heights.capacity() * sizeof(Real);
     }
 
@@ -600,6 +606,7 @@ class ChFsiTerrainWindow::Impl {
     void Stage() {
         if (spatial) {
             spatial->Stage(cache, strip, transfer.stream, stats);
+            sph.m_data_mgr->terrain_bytes = GetDeviceBytes();
             staged = true;
             return;
         }

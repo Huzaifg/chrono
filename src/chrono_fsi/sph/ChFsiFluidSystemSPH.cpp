@@ -2173,6 +2173,12 @@ void ChFsiFluidSystemSPH::OnExchangeSolidStates() {
     if (m_num_rigid_bodies == 0 && m_num_flex1D_meshes == 0 && m_num_flex2D_meshes == 0)
         return;
 
+    // Sequential coupling can exchange poses before the window rebuilds the sort map.
+    if (m_data_mgr->streaming && (m_frame == 0 || m_force_proximity_search)) {
+        m_bce_mgr->UpdateBodyMarkerStateInitial();
+        return;
+    }
+
     m_bce_mgr->UpdateBodyMarkerState();
     m_bce_mgr->UpdateMeshMarker1DState();
     m_bce_mgr->UpdateMeshMarker2DState();

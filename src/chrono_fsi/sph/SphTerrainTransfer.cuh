@@ -22,6 +22,14 @@ struct Source {
     int reserved = 0;
 };
 
+__global__ void InitializeSources(Source* sources, int live, int soil, const Tile* slots, const double* datums) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < live) {
+        int slot = i / soil;
+        sources[i] = {datums[slot], slots[slot], i % soil};
+    }
+}
+
 struct Parcel {
     State state;
     Source source;
@@ -126,7 +134,6 @@ __global__ void SaveSpatial(Bed old,
                             int count,
                             int* sorted,
                             const int* order,
-                            const int* strip_id,
                             const State* profile,
                             const Real* levels,
                             unsigned int* changed,
@@ -137,14 +144,11 @@ __global__ void SaveSpatial(Bed old,
         return;
     int slot = sorted[j];
     auto p = old.Read(order[j]);
-    int k = strip_id[slot];
-    if (k >= 0) {
-        bool initial = Pristine(p, tiles[slot], datums[slot], old.grid, profile, levels + slot * old.grid.columns);
-        // Reuse the consumed sort key. A negative value encodes the original solver index.
-        sorted[j] = initial ? p.source.ordinal : ~order[j];
-        if (!initial)
-            atomicAdd(changed + k, 1u);
-    }
+    bool initial = Pristine(p, tiles[slot], datums[slot], old.grid, profile, levels + slot * old.grid.columns);
+    // Reuse the consumed sort key. A negative value encodes the original solver index.
+    sorted[j] = initial ? p.source.ordinal : ~order[j];
+    if (!initial)
+        atomicAdd(changed + slot, 1u);
 }
 
 __global__ void MarkNative(int n, const int* ordinal, int* present) {
@@ -312,12 +316,9 @@ class SpatialTransfer {
     SpatialTransfer(Grid g, const Window::Config& cfg) : live(g.total_soil), capacity(g.total_soil + int(cfg.extra_particles)), grid(g), tiles(g.side * g.side) {
         keys.resize(capacity);
         sources.resize(capacity);
-        order.resize(capacity);
-        sorted.resize(capacity);
         holes.resize(capacity);
         offsets.resize(tiles + 1);
-        dirty.resize(2 * grid.side - 1);
-        strip_ids.resize(tiles);
+        dirty.resize(tiles);
         locations.resize(tiles);
         datums.resize(tiles);
         scratch.resize(2 * grid.soil);
@@ -328,20 +329,16 @@ class SpatialTransfer {
         for (int s = 0; s < tiles; ++s)
             vertical[s] = elevations[s].datum;
         thrust::copy(vertical.begin(), vertical.end(), datums.begin());
-        std::vector<Source> initial(live);
-        for (int i = 0; i < live; ++i) {
-            int s = i / grid.soil;
-            initial[i] = {elevations[s].datum, slots[s], i % grid.soil};
-        }
-        thrust::copy(initial.begin(), initial.end(), sources.begin());
+        thrust::copy(slots.begin(), slots.end(), locations.begin());
+        InitializeSources<<<Blocks(live), 256>>>(Raw(sources), live, grid.soil, Raw(locations), Raw(datums));
+        Check(gpuGetLastError());
     }
 
     size_t Bytes() const {
         return sources.capacity() * sizeof(Source) + locations.capacity() * sizeof(Tile) + rigid.capacity() * sizeof(State) + datums.capacity() * sizeof(double) +
-               (keys.capacity() + order.capacity() + sorted.capacity() + holes.capacity() + offsets.capacity() + strip_ids.capacity() + dirty.capacity() + scratch.capacity() +
-                absent.capacity()) *
+               (keys.capacity() + order.capacity() + sorted.capacity() + holes.capacity() + offsets.capacity() + dirty.capacity() + scratch.capacity() + absent.capacity()) *
                    sizeof(int) +
-               (upload_size + download_size) * sizeof(Parcel);
+               (upload.capacity + download.capacity) * sizeof(Parcel);
     }
 
     void Stage(const SphTerrainCache& cache, const std::vector<Tile>& strip, gpuStream stream, Window::Stats& stats) {
@@ -361,11 +358,7 @@ class SpatialTransfer {
             missing_count += p.Missing(grid.soil);
         }
         std::vector<int> missing(missing_count);
-        if (dirty_count > upload_size) {
-            upload = std::make_unique<Staging<Parcel>>();
-            upload->Allocate(dirty_count);
-            upload_size = dirty_count;
-        }
+        upload.Reserve(dirty_count);
         for (size_t j = 0; j < incoming.size(); ++j) {
             auto part = incoming[j];
             size_t ids = part.patch.Missing(grid.soil) * sizeof(int);
@@ -375,7 +368,7 @@ class SpatialTransfer {
             if (ids)
                 std::memcpy(missing.data() + part.first, bytes, ids);
             if (part.patch.changed)
-                std::memcpy(upload->host + part.offset, bytes + ids, part.patch.changed * sizeof(Parcel));
+                std::memcpy(upload.host + part.offset, bytes + ids, part.patch.changed * sizeof(Parcel));
         }
         if (missing_count) {
             absent.assign(missing.begin(), missing.end());
@@ -383,7 +376,7 @@ class SpatialTransfer {
         }
         if (dirty_count) {
             size_t bytes = size_t(dirty_count) * sizeof(Parcel);
-            Check(gpuMemcpyAsync(upload->device, upload->host, bytes, gpuMemcpyHostToDevice, stream));
+            Check(gpuMemcpyAsync(upload.device, upload.host, bytes, gpuMemcpyHostToDevice, stream));
             stats.uploaded_bytes += bytes;
         }
     }
@@ -405,7 +398,7 @@ class SpatialTransfer {
                                                Window::Stats& stats,
                                                bool& incomplete) {
         const auto& c = *mgr.countersH;
-        if (c.worlds.count != 1 || mgr.paramsH->integration_scheme == IntegrationScheme::IMPLICIT_SPH || capacity > INT_MAX - c.numBceMarkers)
+        if (c.worlds.count != 1 || mgr.paramsH->integration_scheme == IntegrationScheme::IMPLICIT_SPH || c.numBceMarkers > size_t(INT_MAX - capacity))
             throw std::logic_error("Spatial CRM requires one explicit bed within the marker index range.");
         if (incoming.size() != strip.size())
             throw std::length_error("Incoming soil exceeds CRM spatial capacity.");
@@ -415,37 +408,31 @@ class SpatialTransfer {
             Check(gpuGetLastError());
         }
         // Keep holes in ascending order. Sort only outgoing indices.
-        int selected = int(thrust::copy_if(thrust::device, zero, zero + live, keys.begin(), holes.begin(), Selected{tiles}) - holes.begin());
-        thrust::copy_n(holes.begin(), selected, order.begin());
-        thrust::gather(order.begin(), order.begin() + selected, keys.begin(), sorted.begin());
-        thrust::stable_sort_by_key(sorted.begin(), sorted.begin() + selected, order.begin());
-        thrust::lower_bound(thrust::device, sorted.begin(), sorted.begin() + selected, zero, zero + tiles + 1, offsets.begin());
+        int removed = int(thrust::copy_if(thrust::device, zero, zero + live, keys.begin(), holes.begin(), Selected{tiles}) - holes.begin());
+        order.resize(removed);
+        sorted.resize(removed);
+        thrust::copy_n(holes.begin(), removed, order.begin());
+        thrust::gather(order.begin(), order.end(), keys.begin(), sorted.begin());
+        thrust::stable_sort_by_key(sorted.begin(), sorted.end(), order.begin());
+        thrust::lower_bound(thrust::device, sorted.begin(), sorted.end(), zero, zero + tiles + 1, offsets.begin());
         std::vector<int> start(tiles + 1);
         thrust::copy(offsets.begin(), offsets.end(), start.begin());
-        if (start.back() != selected)
+        if (start.back() != removed)
             throw std::out_of_range("Soil left the resident CRM window before handoff.");
-        std::vector<int> counts(tiles), ids(tiles, -1);
-        for (int i = 0; i < tiles; ++i)
-            counts[i] = start[i + 1] - start[i];
-        int removed = 0, added = 0;
-        for (size_t j = 0; j < outgoing.size(); ++j) {
-            ids[outgoing[j]] = int(j);
-            removed += counts[outgoing[j]];
-            added += incoming[j].patch.Count();
-        }
+        int added = 0;
+        for (const auto& part : incoming)
+            added += part.patch.Count();
         if (added > capacity - (live - removed))
             throw std::length_error("CRM spatial capacity exceeded. Increase extra_particles.");
         int next = live - removed + added;
         Bed old{grid, arrays, Raw(sources), center, z};
         Bed after{grid, arrays, Raw(sources), target, next_z};
-        thrust::copy(ids.begin(), ids.end(), strip_ids.begin());
-        thrust::copy(slots.begin(), slots.end(), locations.begin());
         thrust::fill(dirty.begin(), dirty.end(), 0u);
-        if (selected) {
-            SaveSpatial<<<Blocks(selected), 256>>>(old, selected, Raw(sorted), Raw(order), Raw(strip_ids), profile, heights, Raw(dirty), Raw(locations), Raw(datums));
+        if (removed) {
+            SaveSpatial<<<Blocks(removed), 256>>>(old, removed, Raw(sorted), Raw(order), profile, heights, Raw(dirty), Raw(locations), Raw(datums));
             Check(gpuGetLastError());
         }
-        auto evicted = Download(old, slots, outgoing, counts, start, stats);
+        auto evicted = Download(old, slots, outgoing, start, stats);
         incomplete = true;
         int nrigid = int(c.numRigidMarkers);
         if (live != next && nrigid) {
@@ -489,7 +476,7 @@ class SpatialTransfer {
             auto part = incoming[j];
             if (!part.patch.Count())
                 continue;
-            auto p = part.patch.changed ? upload->device + part.offset : nullptr;
+            auto p = part.patch.changed ? upload.device + part.offset : nullptr;
             auto missing = part.patch.Missing(grid.soil) ? Raw(absent) + part.first : nullptr;
             FillSpatial<<<Blocks(part.patch.Count()), 256>>>(after, strip[j], elevations[outgoing[j]].datum, part.patch, missing, p, profile, levels + j * grid.columns, Raw(holes),
                                                              first, removed, live);
@@ -521,30 +508,26 @@ class SpatialTransfer {
     std::list<SphTerrainCache::Entry> Download(Bed old,
                                                const std::vector<Tile>& slots,
                                                const std::vector<int>& outgoing,
-                                               const std::vector<int>& counts,
                                                const std::vector<int>& start,
                                                Window::Stats& stats) {
-        std::vector<unsigned int> changed(outgoing.size());
-        thrust::copy_n(dirty.begin(), changed.size(), changed.begin());
+        std::vector<unsigned int> changed(tiles);
+        thrust::copy(dirty.begin(), dirty.end(), changed.begin());
         // Dense disturbance is cheaper to gather directly than to build an exception list.
-        for (size_t j = 0; j < outgoing.size(); ++j) {
-            unsigned int n = counts[outgoing[j]];
-            if (changed[j] > n / 4)
-                changed[j] = n;
+        int total = 0;
+        for (int s : outgoing) {
+            unsigned int n = start[s + 1] - start[s];
+            if (changed[s] > n / 4)
+                changed[s] = n;
+            total += changed[s];
         }
-        int total = std::accumulate(changed.begin(), changed.end(), 0);
-        if (total > download_size) {
-            download = std::make_unique<Staging<Parcel>>();
-            download->Allocate(total);
-            download_size = total;
-        }
+        download.Reserve(total);
         auto zero = thrust::make_counting_iterator(0);
         std::vector<int> missing;
         std::vector<Incoming> saved;
         int offset = 0;
-        for (size_t j = 0; j < outgoing.size(); ++j) {
-            int s = outgoing[j], n = counts[s];
-            Patch p{n - int(changed[j]), int(changed[j])};
+        for (int s : outgoing) {
+            int n = start[s + 1] - start[s];
+            Patch p{n - int(changed[s]), int(changed[s])};
             if (p.native > grid.soil)
                 throw std::logic_error("Excess native CRM particles.");
             saved.push_back({p, offset, int(missing.size())});
@@ -563,7 +546,7 @@ class SpatialTransfer {
             if (p.changed) {
                 if (p.native)
                     thrust::copy_if(thrust::device, zero, zero + n, sorted.begin() + start[s], order.begin() + start[s], Modified{});
-                GatherChanges<<<Blocks(p.changed), 256>>>(old, p.changed, p.native != 0, Raw(order) + start[s], Raw(sorted) + start[s], download->device + offset);
+                GatherChanges<<<Blocks(p.changed), 256>>>(old, p.changed, p.native != 0, Raw(order) + start[s], Raw(sorted) + start[s], download.device + offset);
                 Check(gpuGetLastError());
                 offset += p.changed;
             }
@@ -571,7 +554,7 @@ class SpatialTransfer {
         stats.downloaded_bytes += missing.size() * sizeof(int);
         if (total) {
             size_t bytes = size_t(total) * sizeof(Parcel);
-            Check(gpuMemcpy(download->host, download->device, bytes, gpuMemcpyDeviceToHost));
+            Check(gpuMemcpy(download.host, download.device, bytes, gpuMemcpyDeviceToHost));
             stats.downloaded_bytes += bytes;
         }
         std::list<SphTerrainCache::Entry> evicted;
@@ -579,7 +562,7 @@ class SpatialTransfer {
             auto p = saved[j];
             if (p.patch.changed || p.patch.native != grid.soil) {
                 auto ids = p.patch.Missing(grid.soil) ? missing.data() + p.first : nullptr;
-                auto records = p.patch.changed ? download->host + p.offset : nullptr;
+                auto records = p.patch.changed ? download.host + p.offset : nullptr;
                 evicted.push_back({slots[outgoing[j]], SaveTile(p.patch, ids, records, grid.soil), 0});
             }
         }
@@ -594,12 +577,10 @@ class SpatialTransfer {
     };
     std::vector<Incoming> incoming;
     thrust::device_vector<Source> sources;
-    thrust::device_vector<int> keys, order, sorted, holes, offsets, strip_ids, scratch, absent;
+    thrust::device_vector<int> keys, order, sorted, holes, offsets, scratch, absent;
     thrust::device_vector<unsigned int> dirty;
     thrust::device_vector<Tile> locations;
     thrust::device_vector<double> datums;
     thrust::device_vector<State> rigid;
-    std::unique_ptr<Staging<Parcel>> upload, download;
-    int upload_size = 0;
-    int download_size = 0;
+    Staging<Parcel> upload, download;
 };
