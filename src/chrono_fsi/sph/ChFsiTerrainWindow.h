@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "chrono/geometry/ChAABB.h"
 #include "chrono_fsi/ChApiFsi.h"
@@ -68,7 +69,7 @@ class CH_FSI_API ChFsiTerrainWindow {
         double vertical_origin_step = 0;
 
         Ownership ownership = Ownership::MATERIAL;
-        size_t extra_particles = 0;  ///< Lazy mode permits this many particles above the initial count. Exceeding the limit rejects the shift.
+        size_t extra_particles = 0;  ///< Lazy mode reserves this many particles beyond the maximum unmodified bed.
     };
 
     struct Stats {
@@ -92,6 +93,10 @@ class CH_FSI_API ChFsiTerrainWindow {
     /// Create the bed and bottom on an empty CRM system before FSI initialization. Disable free flow and settling.
     /// Surface elevation is sampled only for resident and incoming tiles. Material parameters are uniform.
     ChFsiTerrainWindow(ChFsiFluidSystemSPH& sph, const Config& config, const ChVector3d& center);
+    /// Follow several centers on one lazy bed. Each requests tiles_per_side squared tiles.
+    /// Shared tiles exist once, including their deformation history. The odd domain_tiles sets
+    /// the side of the common search grid in tiles, excluding guards. It must fit the union.
+    ChFsiTerrainWindow(ChFsiFluidSystemSPH& sph, const Config& config, const std::vector<ChVector3d>& centers, int domain_tiles);
     ~ChFsiTerrainWindow();
 
     /// Call before each coupled step with the rover position. Returns true on a shift.
@@ -99,8 +104,15 @@ class CH_FSI_API ChFsiTerrainWindow {
     /// The ChFsiProblemCartesian::ConstructStreamingPatch wrapper calls this automatically.
     bool Synchronize(const ChVector3d& center);
 
+    /// Update all requests in their original order, at most one tile per axis per step.
+    /// Returns true if the resident set changes. GetSoilBounds encloses any gaps between windows.
+    bool SynchronizeWindows(const std::vector<ChVector3d>& centers);
+
     /// Original particle spacing in meters, before conversion to solver precision.
     double GetSpacing() const;
+
+    /// Number of distinct resident tiles, counting overlaps once.
+    size_t GetNumResidentTiles() const;
 
     /// Current resident soil population, excluding boundary markers.
     size_t GetNumSPHParticles() const;

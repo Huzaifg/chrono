@@ -37,7 +37,9 @@
 
 #include "chrono/physics/ChSystemSMC.h"
 
+#include "chrono/utils/ChBodyGeometry.h"
 #include "chrono_fsi/sph/ChFsiProblemSPH.h"
+#include "chrono_fsi/sph/ChFsiSystemSPH.h"
 
 using namespace chrono;
 using namespace chrono::fsi;
@@ -189,7 +191,91 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
     return sph->GetParticleVelocities(MarkerGroup::FLUID);
 }
 
+// A disturbed tile under both requests must survive separation, disk eviction and reunion exactly once.
+void TestSharedWindows() {
+    ChSystemSMC sys;
+    ChFsiFluidSystemSPH sph;
+    ChFsiSystemSPH fsi(&sys, &sph);
+    fsi.SetVerbose(false);
+    fsi.SetCouplingScheme(ChFsiSystem::CouplingScheme::SEQUENTIAL);
+    fsi.SetStepSizeCFD(0.0001);
+    fsi.SetStepsizeMBD(0.0001);
+    ChFsiFluidSystemSPH::SoilProperties soil;
+    soil.density = 1700;
+    soil.Young_modulus = 1e6;
+    soil.Poisson_ratio = 0.3;
+    sph.SetCrmSPH(soil);
+    ChFsiFluidSystemSPH::SPHParameters params;
+    params.initial_spacing = 0.015625;
+    params.d0_multiplier = 1.2;
+    params.viscosity_method = ViscosityMethod::ARTIFICIAL_BILATERAL;
+    sph.SetSPHParameters(params);
+    fsi.SetGravitationalAcceleration(ChVector3d(0, 0, -1.62));
+    sph.SetActiveDomainCylinder(0.08);
+    auto body = chrono_types::make_shared<ChBody>();
+    body->SetFixed(true);
+    body->SetPos(ChVector3d(0, 0, 0.025));
+    sys.AddBody(body);
+    auto shape = chrono_types::make_shared<utils::ChBodyGeometry>();
+    shape->coll_spheres.emplace_back(VNULL, 0.035);
+    fsi.AddRigidBody(body, shape, false);
+    ChFsiTerrainWindow::Config config;
+    config.ownership = Ownership::LAZY;
+    config.tile_cells = 8;
+    config.tiles_per_side = 5;
+    config.layers = 6;
+    config.host_cache_bytes = 0;
+    config.extra_particles = 512;
+    config.max_height = 0.02;
+    config.height = [](double x, double y) { return x < -0.2 && y > 0 ? 0.015625 : 0.; };
+    std::vector<ChVector3d> centers(2, VNULL);
+    ChFsiTerrainWindow window(sph, config, centers, 15);
+    fsi.Initialize();
+    for (int i = 0; i < 3; ++i)
+        fsi.DoStepDynamics(0.0001);
+    auto snapshot = [&]() {
+        auto pos = sph.GetParticlePositions(MarkerGroup::FLUID);
+        auto vel = sph.GetParticleVelocities(MarkerGroup::FLUID);
+        auto stress = sph.GetParticleStressDiagonal(MarkerGroup::FLUID);
+        auto shear = sph.GetParticleStressOffDiagonal(MarkerGroup::FLUID);
+        auto props = sph.GetParticleFluidProperties(MarkerGroup::FLUID);
+        std::vector<std::array<double, 15>> records;
+        for (size_t j = 0; j < pos.size(); ++j)
+            records.push_back({pos[j].x(), pos[j].y(), pos[j].z(), vel[j].x(), vel[j].y(), vel[j].z(), stress[j].x(), stress[j].y(), stress[j].z(), shear[j].x(), shear[j].y(),
+                               shear[j].z(), props[j].x(), props[j].y(), props[j].z()});
+        std::sort(records.begin(), records.end());
+        return records;
+    };
+    auto before = snapshot();
+    bool valid = !window.SynchronizeWindows(centers);
+    for (int i : {1, 2, 3, 4, 5, 4, 3, 2, 1, 0}) {
+        centers[0].x() = i * 0.125;
+        centers[1].x() = -centers[0].x();
+        body->SetPos(centers[0] + ChVector3d(0, 0, 0.025));
+        window.SynchronizeWindows(centers);
+        auto stats = window.GetStats();
+        size_t tiles = 5 * (5 + std::min(5, 2 * i));
+        valid &= window.GetNumResidentTiles() == tiles && sph.GetNumBoundaryMarkers() == tiles * 64 * sph.GetNumBCELayers();
+        valid &= before.size() + stats.spatial_in == window.GetNumSPHParticles() + stats.spatial_out;
+        if (i == 5) {
+            valid &= stats.disk_tiles > 0;
+            body->SetPos(ChVector3d(0, 0, 0.025));
+            try {
+                window.SynchronizeWindows(centers);
+                valid = false;
+            } catch (const std::out_of_range&) {
+                // The gap is inside the global bounds but has no soil.
+            }
+        }
+    }
+    Check("shared tiles, bottom markers and spatial handoffs", valid && window.GetStats().disk_restores > 0);
+    Check("split and reunion preserve disturbed soil", before == snapshot());
+    fsi.DoStepDynamics(0.0001);
+    Check("rigid force after reunion", std::isfinite(fsi.GetFsiBodyForce(0).Length()));
+}
+
 int main(int argc, char* argv[]) {
+    TestSharedWindows();
     auto near_vel = TestStreamingPatch(VNULL, false);
     auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0), true);
     Check("translation preserves the resumed soil velocity field", near_vel == far_vel);

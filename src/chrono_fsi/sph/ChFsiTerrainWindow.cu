@@ -20,6 +20,7 @@
 #include <cstring>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -384,7 +385,7 @@ T* Raw(thrust::device_vector<T>& v) {
 
 class ChFsiTerrainWindow::Impl {
   public:
-    Impl(ChFsiFluidSystemSPH& system, const Config& cfg, const ChVector3d& position)
+    Impl(ChFsiFluidSystemSPH& system, const Config& cfg, const ChVector3d& position, const std::vector<ChVector3d>* positions = nullptr, int span = 0)
         : sph(system), config(cfg), cache(cfg.host_cache_bytes, cfg.cache_directory) {
         auto& mgr = *sph.m_data_mgr;
         const auto& p = sph.GetParams();
@@ -404,7 +405,27 @@ class ChFsiTerrainWindow::Impl {
         // A rounded spacing multiplied by a distant tile index would move the entire lattice.
         spacing = sph.m_initial_spacing;
         pitch = cells * spacing;
-        first = center = prepared = Index(position);
+        int max_tiles = n * n;
+        if (positions) {
+            if (positions->empty() || cfg.ownership != Ownership::LAZY || span < n || span % 2 == 0 || int64_t(span) * span > INT_MAX || span > INT_MAX / cells - 2)
+                throw std::invalid_argument("Shared CRM requires centers, lazy ownership and an odd search span covering every request.");
+            layout.span = span;
+            for (const auto& pos : *positions)
+                requests.push_back(Index(pos));
+            pending.resize(requests.size());
+            center = SharedOrigin(requests);
+            size_t peak = std::min(size_t(span) * span, requests.size() * n * n);
+            if (peak > size_t(INT_MAX - 1) / (grid.soil + grid.wall))
+                throw std::overflow_error("Shared CRM exceeds the marker index range.");
+            max_tiles = int(peak);
+            for (const auto& entry : Union(requests))
+                slots.push_back(entry.first);
+            grid.total_soil = int(slots.size()) * grid.soil;
+        } else {
+            center = Index(position);
+            slots.resize(n * n);
+        }
+        first = prepared = center;
         int capacity = 2 * n - 1;
         stats.peak_particles = grid.total_soil;
         if (config.ownership == Ownership::MATERIAL) {
@@ -412,31 +433,33 @@ class ChFsiTerrainWindow::Impl {
             staging.Reserve(size_t(capacity) * grid.soil);
             outgoing.resize(size_t(capacity) * grid.soil);
         } else {
-            if (config.extra_particles > size_t(INT_MAX) - grid.total_soil - size_t(n) * n * grid.wall)
+            if (config.extra_particles >= size_t(INT_MAX) - size_t(max_tiles) * (grid.soil + grid.wall))
                 throw std::overflow_error("CRM spatial capacity exceeds the marker index range.");
-            spatial = std::make_unique<SpatialTransfer>(grid, config);
+            spatial = std::make_unique<SpatialTransfer>(grid, config, max_tiles);
         }
         heights.Reserve(size_t(capacity) * columns);
         strip.reserve(capacity);
-        slots.resize(n * n);
-        elevations.resize(n * n);
-        next_elevations.resize(n * n);
+        elevations.resize(slots.size());
+        next_elevations.resize(slots.size());
         std::vector<Real> initial_z;
         if (cfg.vertical_origin_step > 0) {
             initial_z.resize(grid.total_soil);
             if (!spatial)
                 offsets.Reserve(2 * n * n);
         }
-        std::vector<Real> levels(n * n * columns);
-        for (int i = 0; i < n * n; ++i) {
-            Tile tile{center.x + i % n - n / 2, center.y + i / n - n / 2};
-            int slot = Slot(tile);
-            slots[slot] = tile;
-            elevations[slot] = Sample(tile, levels.data() + slot * columns);
+        std::vector<Real> levels(slots.size() * columns);
+        if (!positions) {
+            for (int i = 0; i < n * n; ++i) {
+                Tile tile{center.x + i % n - n / 2, center.y + i / n - n / 2};
+                slots[Slot(tile)] = tile;
+            }
         }
-        current_z = elevations[Slot(center)].datum;
+        for (size_t i = 0; i < slots.size(); ++i)
+            elevations[i] = Sample(slots[i], levels.data() + i * columns);
+        current_z = positions ? elevations.front().datum : elevations[Slot(center)].datum;
         ValidateRelief(elevations, current_z);
-        resident_heights.assign(levels.begin(), levels.end());
+        resident_heights.resize(max_tiles * columns);
+        thrust::copy(levels.begin(), levels.end(), resident_heights.begin());
         // Use the same pressure initialization as a static bed. Keep one depth profile for all future tiles.
         std::vector<DepthPressurePropertiesCallback> props;
         props.reserve(cfg.layers);
@@ -448,11 +471,11 @@ class ChFsiTerrainWindow::Impl {
         // Adding and then subtracting a distant origin can change which side of a cell face a marker occupies.
         sph.SetComputationalDomain(Domain(), BC_NONE);
         mgr.terrain_origin = Origin(center, current_z);
-        soil_bounds = Bounds(center, current_z);
+        soil_bounds = ResidentBounds();
         domain = sph.GetComputationalDomain();
         std::vector<Anchor> initial(grid.total_soil);
         for (int pass = 0; pass < 2; ++pass) {
-            for (int slot = 0; slot < n * n; ++slot) {
+            for (int slot = 0; slot < int(slots.size()); ++slot) {
                 Tile relative = slots[slot] - center;
                 for (int i = 0; i < (pass ? grid.wall : grid.soil); ++i) {
                     int col = i % columns;
@@ -542,8 +565,22 @@ class ChFsiTerrainWindow::Impl {
         }
     }
 
+    ChAABB ResidentBounds() const {
+        if (requests.empty())
+            return Bounds(center, current_z);
+        auto box = Bounds(requests.front(), current_z);
+        for (auto t : requests)
+            box += Bounds(t, current_z);
+        return box;
+    }
+
     ChAABB Domain() const {
         auto box = Bounds({0, 0});
+        if (!requests.empty()) {
+            double half = 0.5 * layout.span * pitch;
+            box.min.x() = box.min.y() = -half;
+            box.max.x() = box.max.y() = half;
+        }
         double guard = (grid.bottom + 1) * double(grid.dx);
         box.min -= ChVector3d(pitch, pitch, guard);
         box.max += ChVector3d(pitch, pitch, config.clearance);
@@ -626,11 +663,15 @@ class ChFsiTerrainWindow::Impl {
         staged = true;
     }
 
+    Arrays Markers() {
+        auto& d = *sph.m_data_mgr->sphMarkers_D;
+        return {Raw(d.posRadD), Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD), Raw(d.tauXyXzYzD),
+                Raw(d.pcEvSvD), Raw(anchors), local_z.empty() ? nullptr : Raw(local_z)};
+    }
+
     void Exchange(Tile target, double available) {
         auto& mgr = *sph.m_data_mgr;
-        auto& d = *mgr.sphMarkers_D;
-        Arrays arrays{Raw(d.posRadD),    Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD),
-                      Raw(d.tauXyXzYzD), Raw(d.pcEvSvD), Raw(anchors),      local_z.empty() ? nullptr : Raw(local_z)};
+        Arrays arrays = Markers();
         sph.SynchronizeCopyStream();
         bool prefetched = prepared == target;
         if (!prefetched)
@@ -718,8 +759,13 @@ class ChFsiTerrainWindow::Impl {
         stats.generated += strip.size() - restored;
         if (prefetched)
             stats.prefetched += strip.size();
-        for (auto tile : strip)
-            slots[Slot(tile)] = tile;
+        if (requests.empty()) {
+            for (auto tile : strip)
+                slots[Slot(tile)] = tile;
+        } else {
+            slots.swap(layout.slots);
+            requests.swap(pending);
+        }
 
         current_z = next_z;
         elevations.swap(next_elevations);
@@ -734,14 +780,14 @@ class ChFsiTerrainWindow::Impl {
         stats.disk_restores = cache.DiskRestores();
         ++stats.shifts;
         center = prepared = target;
-        soil_bounds = Bounds(center, current_z);
+        soil_bounds = ResidentBounds();
         domain = sph.GetComputationalDomain();
         strip.clear();
         sph.m_force_proximity_search = true;
         exchange_incomplete = false;
     }
 
-    bool Step(const ChVector3d& pos) {
+    double CheckStep() const {
         if (exchange_incomplete)
             throw std::logic_error("Cannot resume an interrupted terrain exchange.");
         if (!sph.m_is_initialized)
@@ -751,10 +797,16 @@ class ChFsiTerrainWindow::Impl {
         if (mgr.has_ad || mgr.countersH->numFsiNodes1D || mgr.countersH->numFsiNodes2D || mgr.countersH->numFluidMarkers != unsigned(spatial ? spatial->live : grid.total_soil) ||
             mgr.countersH->numBoundaryMarkers != unsigned(grid.wall * slots.size()) || !mgr.active_radius || sph.ActiveDomainsSuspended())
             throw std::logic_error("Streaming requires an isolated CRM bed with rigid active cylinders only.");
+        return mgr.active_radius + 2 * p.h_multiplier * p.h;
+    }
+
+    bool Step(const ChVector3d& pos) {
+        if (!requests.empty())
+            throw std::logic_error("Use SynchronizeWindows for a shared CRM bed.");
+        double margin = CheckStep();
         if (cache.Ready() && !staged)
             Stage();
         Tile next = Index(pos);
-        double margin = mgr.active_radius + 2 * p.h_multiplier * p.h;
         double available = pitch;
         auto box = Bounds(next);
         for (auto& body : sph.m_bodies) {
@@ -779,13 +831,125 @@ class ChFsiTerrainWindow::Impl {
         return false;
     }
 
+    // Retain the local origin while the entire union fits the search grid.
+    Tile SharedOrigin(const std::vector<Tile>& centers) const {
+        Tile lo = centers.front(), hi = lo;
+        for (auto t : centers) {
+            lo.x = std::min(lo.x, t.x);
+            lo.y = std::min(lo.y, t.y);
+            hi.x = std::max(hi.x, t.x);
+            hi.y = std::max(hi.y, t.y);
+        }
+        int slack = (layout.span - grid.side) / 2;
+        auto axis = [slack](int low, int high, int origin) {
+            if (int64_t(high) - low > 2 * slack)
+                throw std::out_of_range("CRM requests exceed the shared search span.");
+            return int64_t(high) - origin <= slack && int64_t(origin) - low <= slack ? origin : low + (high - low) / 2;
+        };
+        return {axis(lo.x, hi.x, center.x), axis(lo.y, hi.y, center.y)};
+    }
+
+    std::map<Tile, int> Union(const std::vector<Tile>& centers) const {
+        std::map<Tile, int> requested;
+        int r = grid.side / 2;
+        for (auto t : centers)
+            for (int x = -r; x <= r; ++x)
+                for (int y = -r; y <= r; ++y)
+                    requested.emplace(Tile{t.x + x, t.y + y}, -1);
+        return requested;
+    }
+
+    bool StepWindows(const std::vector<ChVector3d>& positions) {
+        if (requests.empty() || requests.size() != positions.size())
+            throw std::invalid_argument("Supply one center per original CRM request.");
+        double margin = CheckStep();
+        for (size_t i = 0; i < positions.size(); ++i) {
+            pending[i] = Index(positions[i]);
+            if (std::abs(int64_t(pending[i].x) - requests[i].x) > 1 || std::abs(int64_t(pending[i].y) - requests[i].y) > 1)
+                throw std::out_of_range("Move each CRM window at most one tile per axis per step.");
+        }
+        // A bounding box alone would also accept bodies in the gap between two windows.
+        for (const auto& body : sph.m_bodies) {
+            const auto& q = body.fsi_body->body->GetPos();
+            bool covered = std::any_of(pending.begin(), pending.end(), [&](Tile t) {
+                double d = std::max(std::abs(q.x() - t.x * pitch), std::abs(q.y() - t.y * pitch));
+                return d + margin <= 0.5 * grid.side * pitch;
+            });
+            if (!covered)
+                throw std::out_of_range("CRM body and its halo must fit within a requested window.");
+        }
+        if (pending == requests)
+            return false;
+
+        Tile target = SharedOrigin(pending);
+        auto desired = Union(pending);
+        layout.lookup.assign(size_t(layout.span) * layout.span, spatial->tiles + 1);
+        std::vector<int> leaving;
+        for (int i = 0; i < int(slots.size()); ++i) {
+            auto it = desired.find(slots[i]);
+            Tile local = slots[i] - center;
+            int index = (local.y + layout.span / 2) * layout.span + local.x + layout.span / 2;
+            layout.lookup[index] = it == desired.end() ? i : spatial->tiles;
+            if (it == desired.end())
+                leaving.push_back(i);
+            else
+                it->second = i;
+        }
+        if (leaving.empty() && desired.size() == slots.size()) {
+            pending.swap(requests);
+            return false;
+        }
+
+        layout.slots.clear();
+        layout.source.clear();
+        layout.incoming.clear();
+        next_elevations.resize(desired.size());
+        strip.clear();
+        for (const auto& entry : desired) {
+            int i = int(layout.slots.size());
+            layout.slots.push_back(entry.first);
+            if (entry.second < 0) {
+                layout.source.push_back(~int(strip.size()));
+                layout.incoming.push_back(i);
+                strip.push_back(entry.first);
+            } else {
+                layout.source.push_back(entry.second);
+                next_elevations[i] = elevations[entry.second];
+            }
+        }
+
+        // Only entering tiles read back their cached state. Retained particles never leave the GPU.
+        cache.Prefetch(strip);
+        heights.Reserve(strip.size() * grid.columns);
+        for (size_t i = 0; i < strip.size(); ++i)
+            next_elevations[layout.incoming[i]] = Sample(strip[i], heights.host + i * grid.columns);
+        double next_z = next_elevations.front().datum;
+        ValidateRelief(next_elevations, next_z);
+        cache.Wait();
+        sph.SynchronizeCopyStream();
+        auto& mgr = *sph.m_data_mgr;
+        Arrays arrays = Markers();
+        size_t bytes = strip.size() * grid.columns * sizeof(Real);
+        if (bytes)
+            Check(gpuMemcpy(heights.device, heights.host, bytes, gpuMemcpyHostToDevice));
+        stats.uploaded_bytes += bytes;
+        spatial->Stage(cache, strip, 0, stats);
+        auto evicted = spatial->Exchange(mgr, arrays, Raw(profile), Raw(resident_heights), heights.device, slots, strip, leaving, next_elevations,
+                                         center, target, 0, current_z, next_z, stats, exchange_incomplete, &layout);
+        mgr.terrain_bytes = GetDeviceBytes();
+        Finish(target, next_z, false, std::move(evicted));
+        return true;
+    }
+
     ChFsiFluidSystemSPH& sph;
     Config config;
     Grid grid;
     double spacing, pitch;
     ChAABB soil_bounds, domain;
     bool exchange_incomplete = false;
-    Tile first, center, prepared;
+    Tile first, center{}, prepared;
+    SharedLayout layout{};
+    std::vector<Tile> requests, pending;
     Stats stats;
     std::vector<Tile> slots, strip;
     std::vector<Elevation> elevations, next_elevations;
@@ -808,6 +972,13 @@ class ChFsiTerrainWindow::Impl {
 ChFsiTerrainWindow::ChFsiTerrainWindow(ChFsiFluidSystemSPH& sph, const Config& config, const ChVector3d& center)
     : m_impl(std::make_unique<Impl>(sph, config, center)) {}
 
+ChFsiTerrainWindow::ChFsiTerrainWindow(ChFsiFluidSystemSPH& sph, const Config& config, const std::vector<ChVector3d>& centers, int domain_tiles)
+    : m_impl(std::make_unique<Impl>(sph, config, VNULL, &centers, domain_tiles)) {}
+
+bool ChFsiTerrainWindow::SynchronizeWindows(const std::vector<ChVector3d>& centers) {
+    return m_impl->StepWindows(centers);
+}
+
 ChFsiTerrainWindow::~ChFsiTerrainWindow() = default;
 
 bool ChFsiTerrainWindow::Synchronize(const ChVector3d& center) {
@@ -820,6 +991,10 @@ ChFsiTerrainWindow::Stats ChFsiTerrainWindow::GetStats() const {
 
 double ChFsiTerrainWindow::GetSpacing() const {
     return m_impl->spacing;
+}
+
+size_t ChFsiTerrainWindow::GetNumResidentTiles() const {
+    return m_impl->slots.size();
 }
 
 size_t ChFsiTerrainWindow::GetNumSPHParticles() const {
