@@ -12,6 +12,12 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Shared CRM terrain for multiple vehicles · [PR #6](https://github.com/Huzaifg/chrono/pull/6)
+
+- Create one lazy terrain window with a center per vehicle and an odd grid width that covers their maximum spread.
+- Call `SynchronizeWindows` before each coupled step. Overlapping windows share the same soil and bottom markers.
+- As vehicles separate and rejoin, only tiles outside every window leave the GPU. Returning vehicles encounter the same tracks.
+
 ### Moving soil across CRM tiles · [PR #5](https://github.com/Huzaifg/chrono/pull/5)
 
 - Set `ownership` to `ChFsiTerrainWindow::Ownership::LAZY` to push soil across tile boundaries.

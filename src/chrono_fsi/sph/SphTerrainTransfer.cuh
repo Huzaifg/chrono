@@ -78,6 +78,40 @@ struct Bed {
     }
 };
 
+// Compact the resident heights in the same order as the new tile list.
+__global__ void GatherLevels(int n, int columns, const int* source, const Real* old, const Real* incoming, Real* next) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int s = source[i / columns];
+        next[i] = s < 0 ? incoming[(~s) * columns + i % columns] : old[s * columns + i % columns];
+    }
+}
+
+// Old tile -> its outgoing slot, the retained sentinel, or an uncovered cell.
+__global__ void ClassifyUnion(const Real4* pos, int live, int span, Real pitch, const int* lookup, int* keys, int invalid) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= live)
+        return;
+    Real4 p = pos[i];
+    double edge = 0.5 * span * pitch;
+    int key = invalid;
+    if (p.x >= -edge && p.x < edge && p.y >= -edge && p.y < edge && isfinite(p.z)) {
+        int x = int(floor(double(p.x) / pitch + 0.5)) + span / 2;
+        int y = int(floor(double(p.y) / pitch + 0.5)) + span / 2;
+        if (x >= 0 && x < span && y >= 0 && y < span)
+            key = lookup[y * span + x];
+    }
+    keys[i] = key;
+}
+
+struct SharedLayout {
+    int span;
+    std::vector<int> lookup;   // indexed relative to the previous local origin
+    std::vector<int> source;   // old slot or bitwise complement of incoming index
+    std::vector<Tile> slots;
+    std::vector<int> incoming;
+};
+
 struct Selected {
     int skip;
     __host__ __device__ bool operator()(int key) const { return key != skip; }
@@ -186,9 +220,9 @@ __device__ int LatticeIndex(int i, const int* missing, int n) {
 }
 
 // Only positions and anchors change for a survivor that stays in its original solver slot.
-__global__ void KeepSpatial(Bed old, Bed next, int count, const int* keys) {
+__global__ void KeepSpatial(Bed old, Bed next, int count, const int* keys, int retained) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count && keys[i] == old.grid.side * old.grid.side) {
+    if (i < count && keys[i] == retained) {
         auto p = old.Read(i);
         next.markers.pos[i] = next.Project(i, p);
     }
@@ -226,10 +260,10 @@ __global__ void FillSpatial(Bed next,
     next.Write(j < removed ? holes[j] : live + (j - removed), p);
 }
 
-__global__ void SetFloor(Bed next, int live, const Tile* slots, const Real* heights, const State* profile, const double* datums) {
+__global__ void SetFloor(Bed next, int live, int walls, const Tile* slots, const Real* heights, const State* profile, const double* datums) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     const auto& g = next.grid;
-    if (i >= g.side * g.side * g.wall)
+    if (i >= walls)
         return;
     int slot = i / g.wall;
     State s = g.Initial(g.soil + i % g.wall, profile, heights + slot * g.columns);
@@ -274,11 +308,14 @@ Patch ReadPatch(const Payload& bytes, int soil, int capacity) {
     return p;
 }
 
-void ResizeBed(FsiDataManager& mgr, int live, int capacity) {
+void ResizeBed(FsiDataManager& mgr, int live, int walls, int capacity, int max_walls) {
     auto& c = *mgr.countersH;
     auto& d = *mgr.sphMarkers_D;
+    int wall_delta = walls - int(c.numBoundaryMarkers);
+    c.numBoundaryMarkers = walls;
+    c.numBceMarkers = walls + c.numRigidMarkers;
     auto resize = [&](auto& v, int extra = 0) {
-        v.reserve(capacity + c.numBceMarkers + extra);
+        v.reserve(size_t(capacity) + max_walls + c.numRigidMarkers + extra);
         v.resize(live + c.numBceMarkers + extra);
     };
     resize(d.posRadD);
@@ -299,8 +336,8 @@ void ResizeBed(FsiDataManager& mgr, int live, int capacity) {
     int delta = live - int(c.numFluidMarkers);
     for (auto& group : mgr.referenceArray) {
         if (group.z >= 0)
-            group.x += delta;
-        group.y += delta;
+            group.x += delta + (group.z > 0 ? wall_delta : 0);
+        group.y += delta + (group.z >= 0 ? wall_delta : 0);
     }
     c.numFluidMarkers = live;
     c.numAllMarkers = live + c.numBceMarkers;
@@ -313,7 +350,8 @@ void ResizeBed(FsiDataManager& mgr, int live, int capacity) {
 
 class SpatialTransfer {
   public:
-    SpatialTransfer(Grid g, const Window::Config& cfg) : live(g.total_soil), capacity(g.total_soil + int(cfg.extra_particles)), grid(g), tiles(g.side * g.side) {
+    SpatialTransfer(Grid g, const Window::Config& cfg, int max_tiles)
+        : live(g.total_soil), capacity(max_tiles * g.soil + int(cfg.extra_particles)), tiles(max_tiles), grid(g) {
         keys.resize(capacity);
         sources.resize(capacity);
         holes.resize(capacity);
@@ -325,8 +363,8 @@ class SpatialTransfer {
     }
 
     void Initialize(const std::vector<Tile>& slots, const std::vector<Elevation>& elevations) {
-        std::vector<double> vertical(tiles);
-        for (int s = 0; s < tiles; ++s)
+        std::vector<double> vertical(slots.size());
+        for (size_t s = 0; s < slots.size(); ++s)
             vertical[s] = elevations[s].datum;
         thrust::copy(vertical.begin(), vertical.end(), datums.begin());
         thrust::copy(slots.begin(), slots.end(), locations.begin());
@@ -335,7 +373,8 @@ class SpatialTransfer {
     }
 
     size_t Bytes() const {
-        return sources.capacity() * sizeof(Source) + locations.capacity() * sizeof(Tile) + rigid.capacity() * sizeof(State) + datums.capacity() * sizeof(double) +
+        return (lookup.capacity() + level_source.capacity()) * sizeof(int) + compact_levels.capacity() * sizeof(Real) +
+               sources.capacity() * sizeof(Source) + locations.capacity() * sizeof(Tile) + rigid.capacity() * sizeof(State) + datums.capacity() * sizeof(double) +
                (keys.capacity() + order.capacity() + sorted.capacity() + holes.capacity() + offsets.capacity() + dirty.capacity() + scratch.capacity() + absent.capacity()) *
                    sizeof(int) +
                (upload.capacity + download.capacity) * sizeof(Parcel);
@@ -396,15 +435,21 @@ class SpatialTransfer {
                                                double z,
                                                double next_z,
                                                Window::Stats& stats,
-                                               bool& incomplete) {
+                                               bool& incomplete,
+                                               const SharedLayout* layout = nullptr) {
         const auto& c = *mgr.countersH;
-        if (c.worlds.count != 1 || mgr.paramsH->integration_scheme == IntegrationScheme::IMPLICIT_SPH || c.numBceMarkers > size_t(INT_MAX - capacity))
+        if (c.worlds.count != 1 || mgr.paramsH->integration_scheme == IntegrationScheme::IMPLICIT_SPH || c.numRigidMarkers > size_t(INT_MAX - capacity - tiles * grid.wall - 1))
             throw std::logic_error("Spatial CRM requires one explicit bed within the marker index range.");
         if (incoming.size() != strip.size())
             throw std::length_error("Incoming soil exceeds CRM spatial capacity.");
         auto zero = thrust::make_counting_iterator(0);
         if (live) {
-            Classify<<<Blocks(live), 256>>>(arrays.pos, live, grid.side, grid.dx * grid.cells, center_slot, target - center, Raw(keys));
+            if (layout) {
+                lookup.assign(layout->lookup.begin(), layout->lookup.end());
+                ClassifyUnion<<<Blocks(live), 256>>>(arrays.pos, live, layout->span, grid.dx * grid.cells, Raw(lookup), Raw(keys), tiles + 1);
+            } else {
+                Classify<<<Blocks(live), 256>>>(arrays.pos, live, grid.side, grid.dx * grid.cells, center_slot, target - center, Raw(keys));
+            }
             Check(gpuGetLastError());
         }
         // Keep holes in ascending order. Sort only outgoing indices.
@@ -435,14 +480,16 @@ class SpatialTransfer {
         auto evicted = Download(old, slots, outgoing, start, stats);
         incomplete = true;
         int nrigid = int(c.numRigidMarkers);
-        if (live != next && nrigid) {
+        int walls = int(elevations.size()) * grid.wall;
+        bool resize = live != next || walls != int(c.numBoundaryMarkers);
+        if (resize && nrigid) {
             rigid.resize(nrigid);
             MoveRigid<<<Blocks(nrigid), 256>>>(arrays, int(c.startRigidMarkers), nrigid, Raw(rigid), true);
             Check(gpuGetLastError());
         }
         int keep = std::min(live, next);
-        if (keep) {
-            KeepSpatial<<<Blocks(keep), 256>>>(old, after, keep, Raw(keys));
+        if (keep && (!(center == target) || z != next_z)) {
+            KeepSpatial<<<Blocks(keep), 256>>>(old, after, keep, Raw(keys), tiles);
             Check(gpuGetLastError());
         }
         if (live > next) {
@@ -456,8 +503,8 @@ class SpatialTransfer {
         // The old sorted-to-original map is invalid until the next proximity search.
         mgr.countersH->numExtendedParticles = 0;
         mgr.countersH->numActiveParticles = 0;
-        if (live != next) {
-            ResizeBed(mgr, next, capacity);
+        if (resize) {
+            ResizeBed(mgr, next, walls, capacity, tiles * grid.wall);
             auto& d = *mgr.sphMarkers_D;
             after.markers = {Raw(d.posRadD), Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD), Raw(d.tauXyXzYzD), Raw(d.pcEvSvD), arrays.anchors, arrays.local_z};
             if (nrigid) {
@@ -465,11 +512,22 @@ class SpatialTransfer {
                 Check(gpuGetLastError());
             }
         }
-        auto updated = slots;
-        for (size_t j = 0; j < strip.size(); ++j) {
-            int s = outgoing[j];
-            updated[s] = strip[j];
-            Check(gpuMemcpyAsync(heights + s * grid.columns, levels + j * grid.columns, grid.columns * sizeof(Real), gpuMemcpyDeviceToDevice, 0));
+        std::vector<Tile> ring_slots;
+        const auto& destinations = layout ? layout->incoming : outgoing;
+        if (layout) {
+            level_source.assign(layout->source.begin(), layout->source.end());
+            int count = int(layout->slots.size()) * grid.columns;
+            compact_levels.resize(count);
+            GatherLevels<<<Blocks(count), 256>>>(count, grid.columns, Raw(level_source), heights, levels, Raw(compact_levels));
+            Check(gpuGetLastError());
+            Check(gpuMemcpyAsync(heights, Raw(compact_levels), count * sizeof(Real), gpuMemcpyDeviceToDevice, 0));
+        } else {
+            ring_slots = slots;
+            for (size_t j = 0; j < strip.size(); ++j) {
+                int s = outgoing[j];
+                ring_slots[s] = strip[j];
+                Check(gpuMemcpyAsync(heights + s * grid.columns, levels + j * grid.columns, grid.columns * sizeof(Real), gpuMemcpyDeviceToDevice, 0));
+            }
         }
         int first = 0;
         for (size_t j = 0; j < strip.size(); ++j) {
@@ -478,18 +536,18 @@ class SpatialTransfer {
                 continue;
             auto p = part.patch.changed ? upload.device + part.offset : nullptr;
             auto missing = part.patch.Missing(grid.soil) ? Raw(absent) + part.first : nullptr;
-            FillSpatial<<<Blocks(part.patch.Count()), 256>>>(after, strip[j], elevations[outgoing[j]].datum, part.patch, missing, p, profile, levels + j * grid.columns, Raw(holes),
+            FillSpatial<<<Blocks(part.patch.Count()), 256>>>(after, strip[j], elevations[destinations[j]].datum, part.patch, missing, p, profile, levels + j * grid.columns, Raw(holes),
                                                              first, removed, live);
             Check(gpuGetLastError());
             first += part.patch.Count();
         }
-        std::vector<double> vertical(tiles);
-        for (int s = 0; s < tiles; ++s)
+        const auto& updated = layout ? layout->slots : ring_slots;
+        std::vector<double> vertical(updated.size());
+        for (size_t s = 0; s < updated.size(); ++s)
             vertical[s] = elevations[s].datum;
         thrust::copy(vertical.begin(), vertical.end(), datums.begin());
         thrust::copy(updated.begin(), updated.end(), locations.begin());
-        int walls = grid.wall * tiles;
-        SetFloor<<<Blocks(walls), 256>>>(after, next, Raw(locations), heights, profile, Raw(datums));
+        SetFloor<<<Blocks(walls), 256>>>(after, next, walls, Raw(locations), heights, profile, Raw(datums));
         Check(gpuGetLastError());
         Check(gpuStreamSynchronize(0));
         live = next;
@@ -501,6 +559,7 @@ class SpatialTransfer {
 
     int live;
     const int capacity;
+    const int tiles;
 
   private:
     static int Blocks(int n) { return (n - 1) / 256 + 1; }
@@ -570,13 +629,14 @@ class SpatialTransfer {
     }
 
     Grid grid;
-    int tiles;
     struct Incoming {
         Patch patch;
         int offset, first;
     };
     std::vector<Incoming> incoming;
     thrust::device_vector<Source> sources;
+    thrust::device_vector<int> lookup, level_source;
+    thrust::device_vector<Real> compact_levels;
     thrust::device_vector<int> keys, order, sorted, holes, offsets, scratch, absent;
     thrust::device_vector<unsigned int> dirty;
     thrust::device_vector<Tile> locations;
