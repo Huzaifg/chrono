@@ -335,10 +335,12 @@ void SphCollisionSystem::ArrangeData(std::shared_ptr<SphMarkerDataD> sphMarkersD
 
     // Create active list where all active particles are at the front of the array
     uint numThreads, numBlocks;
-    computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 1024, numBlocks, numThreads);
-
-    fillActiveListD<<<numBlocks, numThreads>>>(U1CAST(m_data_mgr.prefixSumExtendedActivityIdD), INT_32CAST(m_data_mgr.extendedActivityIdentifierOriginalD),
-                                               U1CAST(m_data_mgr.activeListD), (uint)m_data_mgr.countersH->numAllMarkers);
+    const bool canonical = !m_data_mgr.terrain_order.empty();
+    if (!canonical) {
+        computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 1024, numBlocks, numThreads);
+        fillActiveListD<<<numBlocks, numThreads>>>(U1CAST(m_data_mgr.prefixSumExtendedActivityIdD), INT_32CAST(m_data_mgr.extendedActivityIdentifierOriginalD),
+                                                   U1CAST(m_data_mgr.activeListD), (uint)m_data_mgr.countersH->numAllMarkers);
+    }
 
     // Reset cell size
     const auto& worlds = m_data_mgr.countersH->worlds;
@@ -353,9 +355,15 @@ void SphCollisionSystem::ArrangeData(std::shared_ptr<SphMarkerDataD> sphMarkersD
                                          thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()), (uint)m_data_mgr.countersH->numExtendedParticles, m_errflagD);
     gpuCheckErrorFlag(m_errflagD, "calcHashD");
 
-    // Sort Particles based on Hash
-    thrust::sort_by_key(m_data_mgr.markersProximity_D->gridMarkerHashD.begin(), m_data_mgr.markersProximity_D->gridMarkerHashD.begin() + m_data_mgr.countersH->numExtendedParticles,
-                        m_data_mgr.markersProximity_D->gridMarkerIndexD.begin());
+    auto& cells = m_data_mgr.markersProximity_D->gridMarkerHashD;
+    auto& indices = m_data_mgr.markersProximity_D->gridMarkerIndexD;
+    uint n = uint(m_data_mgr.countersH->numExtendedParticles);
+    // Preserve source order among markers in the same cell.
+    if (canonical) {
+        thrust::stable_sort_by_key(cells.begin(), cells.begin() + n, indices.begin());
+    } else {
+        thrust::sort_by_key(cells.begin(), cells.begin() + n, indices.begin());
+    }
 
     // Find the start index and the end index of the sorted array in each cell
     thrust::fill(m_data_mgr.markersProximity_D->cellStartD.begin(), m_data_mgr.markersProximity_D->cellStartD.end(), 0);

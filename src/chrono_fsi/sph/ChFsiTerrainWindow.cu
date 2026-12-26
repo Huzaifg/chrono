@@ -504,6 +504,7 @@ class ChFsiTerrainWindow::Impl {
             if (!initial_z.empty())
                 local_z.reserve(spatial->capacity);
             spatial->Initialize(slots, elevations);
+            spatial->UpdateOrder(mgr, slots, layout, center);
         }
         anchors.assign(initial.begin(), initial.end());
         local_z.assign(initial_z.begin(), initial_z.end());
@@ -691,7 +692,6 @@ class ChFsiTerrainWindow::Impl {
                 outgoing_slots.push_back(Slot(tile));
             auto evicted = spatial->Exchange(mgr, arrays, Raw(profile), Raw(resident_heights), heights.device, slots, strip, outgoing_slots, next_elevations, center, target,
                                              Slot(center), current_z, next_z, stats, exchange_incomplete);
-            mgr.terrain_bytes = GetDeviceBytes();
             Finish(target, next_z, prefetched, std::move(evicted));
             return;
         }
@@ -768,6 +768,10 @@ class ChFsiTerrainWindow::Impl {
             requests.swap(pending);
         }
 
+        if (spatial) {
+            spatial->UpdateOrder(mgr, slots, layout, target);
+            mgr.terrain_bytes = GetDeviceBytes();
+        }
         current_z = next_z;
         elevations.swap(next_elevations);
         // Concurrent coupling may already have advanced the bodies past the last exchange.
@@ -937,7 +941,6 @@ class ChFsiTerrainWindow::Impl {
         spatial->Stage(cache, strip, 0, stats);
         auto evicted = spatial->Exchange(mgr, arrays, Raw(profile), Raw(resident_heights), heights.device, slots, strip, leaving, next_elevations,
                                          center, target, 0, current_z, next_z, stats, exchange_incomplete, &layout);
-        mgr.terrain_bytes = GetDeviceBytes();
         Finish(target, next_z, false, std::move(evicted));
         return true;
     }

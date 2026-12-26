@@ -192,7 +192,7 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
 }
 
 // A disturbed tile under both requests must survive separation, disk eviction and reunion exactly once.
-void TestSharedWindows() {
+auto TestSharedWindows(bool move) {
     ChSystemSMC sys;
     ChFsiFluidSystemSPH sph;
     ChFsiSystemSPH fsi(&sys, &sph);
@@ -246,6 +246,13 @@ void TestSharedWindows() {
         std::sort(records.begin(), records.end());
         return records;
     };
+    auto advance = [&]() {
+        fsi.DoStepDynamics(0.0001);
+        return std::make_tuple(snapshot(), fsi.GetFsiBodyForce(0), fsi.GetFsiBodyTorque(0));
+    };
+    if (!move)
+        return advance();
+
     auto before = snapshot();
     bool valid = !window.SynchronizeWindows(centers);
     try {
@@ -276,12 +283,15 @@ void TestSharedWindows() {
     }
     Check("shared tiles, bottom markers and spatial handoffs", valid && window.GetStats().disk_restores > 0);
     Check("split and reunion preserve disturbed soil", before == snapshot());
-    fsi.DoStepDynamics(0.0001);
-    Check("rigid force after reunion", std::isfinite(fsi.GetFsiBodyForce(0).Length()));
+    auto result = advance();
+    Check("rigid force after reunion", std::isfinite(std::get<1>(result).Length()));
+    return result;
 }
 
 int main(int argc, char* argv[]) {
-    TestSharedWindows();
+    // The next step must match an uninterrupted bed after a round trip without integration.
+    auto reference = TestSharedWindows(false);
+    Check("canonical ordering after reunion", TestSharedWindows(true) == reference);
     auto near_vel = TestStreamingPatch(VNULL, false);
     auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0), true);
     Check("translation preserves the resumed soil velocity field", near_vel == far_vel);
