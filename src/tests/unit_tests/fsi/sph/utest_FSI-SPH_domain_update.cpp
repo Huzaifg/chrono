@@ -27,6 +27,7 @@
 // =============================================================================
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -69,8 +70,10 @@ void Check(const std::string& name, bool cond) {
     }
 }
 
+using Ownership = ChFsiTerrainWindow::Ownership;
+
 // Move the entire original bed out of the window and back without integrating during the trip.
-std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_only) {
+std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_only, Ownership mode = Ownership::MATERIAL) {
     ChSystemSMC sys;
     // A non-binary pitch exposes cumulative drift if the global lattice uses FP32 spacing.
     const double dx = 0.02;
@@ -100,6 +103,8 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
     fsi.AddRigidBodySphere(body, VNULL, 0.03, false);
     fsi.SetActiveDomainCylinder(0.09);
     ChFsiTerrainWindow::Config config;
+    config.ownership = mode;
+    config.extra_particles = 384;
     config.tile_cells = 8;
     config.tiles_per_side = 5;
     config.layers = 6;
@@ -116,8 +121,14 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
           fsi.GetNumSPHParticles() == side * side * config.layers && fsi.GetNumBoundaryBCEMarkers() == side * side * sph->GetNumBCELayers());
     fsi.Initialize();
     Check("streamed depth excludes surface relief", fsi.GetSPHDepth() == (config.layers - 1) * dx);
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 3; ++i)
         fsi.DoStepDynamics(1e-4);
+
+    // Prescribe a new pose so the last exchange differs from both initialization and the return pose.
+    const auto start_markers = sph->GetParticlePositions(MarkerGroup::SOLID);
+    body->SetPos(start + ChVector3d(offset, 0, 0));
+    fsi.DoStepDynamics(1e-4);
+    const auto exchanged = sph->GetParticlePositions(MarkerGroup::SOLID);
 
     auto snapshot = [&] {
         auto fluid = MarkerGroup::FLUID;
@@ -130,9 +141,12 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
     auto ids = sph->FindParticlesInBox(ChFramed(origin), ChVector3d(1, 1, 1), MarkerGroup::FLUID);
     Check("world-space marker query covers the bed", ids.size() == points.size() && !ids.empty());
     bool bounds_follow = true;
+    bool pose_preserved = !exchanged.empty() && exchanged != start_markers;
     for (int i : {1, 2, 3, 4, 5, 4, 3, 2, 1, 0}) {
         body->SetPos(start + ChVector3d(-i * dx * config.tile_cells, i * dx * config.tile_cells, 0));
         window.Synchronize(body->GetPos());
+        const auto markers = sph->GetParticlePositions(MarkerGroup::SOLID);
+        pose_preserved &= std::equal(markers.begin(), markers.end(), exchanged.begin(), exchanged.end(), [](const auto& a, const auto& b) { return a.Equals(b, 1e-7); });
         const double z = origin.z() + (i >= 2 ? config.vertical_origin_step : 0);
         bounds_follow &= window.GetSoilBounds().max.z() == z + config.max_height;
         if (i == 5) {
@@ -149,9 +163,27 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
     }
     Check("domain and soil bounds follow the tile center", bounds_follow);
     auto stats = window.GetStats();
-    Check("streamed soil returns exactly after diagonal reversal", initial == snapshot() && stats.restored > 0 && stats.cached_tiles == 0);
+    auto final = snapshot();
+    // Spatial handoffs may permute solver slots. Compare complete records, including velocity and stress.
+    auto ordered = [](const auto& sample) {
+        std::vector<std::array<double, 15>> records(std::get<0>(sample).size());
+        for (size_t i = 0; i < records.size(); ++i) {
+            int j = 0;
+            auto append = [&](const auto& v) {
+                for (int k = 0; k < 3; ++k)
+                    records[i][j++] = v.at(i)[k];
+            };
+            std::apply([&](const auto&... fields) { (append(fields), ...); }, sample);
+        }
+        std::sort(records.begin(), records.end());
+        return records;
+    };
+    bool exact = mode == Ownership::MATERIAL ? initial == final : ordered(initial) == ordered(final);
+    Check("streamed soil returns exactly after diagonal reversal", exact && stats.restored > 0 && stats.cached_tiles == 0);
     Check("restored tiles release storage", stats.disk_restores == (disk_only ? stats.restored : 0) && stats.cached_bytes == 0 && stats.disk_bytes == 0);
+    Check("shifts preserve the last exchanged rigid pose", pose_preserved && sph->GetParticlePositions(MarkerGroup::SOLID) == exchanged);
     fsi.DoStepDynamics(1e-4);
+    Check("the next exchange updates the rigid pose", sph->GetParticlePositions(MarkerGroup::SOLID) == start_markers);
     return sph->GetParticleVelocities(MarkerGroup::FLUID);
 }
 
@@ -159,7 +191,8 @@ int main(int argc, char* argv[]) {
     auto near_vel = TestStreamingPatch(VNULL, false);
     auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0), true);
     Check("translation preserves the resumed soil velocity field", near_vel == far_vel);
-    TestStreamingPatch(ChVector3d(40000, -40000, 5225.5), true);
+    for (auto mode : {Ownership::MATERIAL, Ownership::LAZY})
+        TestStreamingPatch(ChVector3d(40000, -40000, 5225.5), true, mode);
     ChSystemSMC sysMBS;
     ChFsiProblemCartesian fsi(initial_spacing, &sysMBS);
     fsi.SetVerbose(false);

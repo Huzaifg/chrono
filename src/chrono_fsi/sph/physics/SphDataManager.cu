@@ -611,8 +611,10 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
     world_plan.Upload(sphMarkers_H->pcEvSvH, sphMarkers_D->pcEvSvD, copy);
 
     // Streamed tiles use the device state and the window's depth profile after initialization.
-    if (streaming)
+    if (streaming) {
         *sphMarkers_H = SphMarkerDataH{};
+        m_body_pos_world.resize(num_fsi_bodies);
+    }
 
     fsiBodyState_D->Resize(num_fsi_bodies);
     fsiBodyState_H->Resize(num_fsi_bodies);
@@ -684,6 +686,14 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
             }
         }
     }
+}
+
+void FsiDataManager::RebaseBodyPositions(const ChVector3d& origin) {
+    terrain_origin = origin;
+    auto& pos = fsiBodyState_H->pos;
+    for (size_t i = 0; i < m_body_pos_world.size(); ++i)
+        pos[i] = ToReal3(m_body_pos_world[i] - terrain_origin);
+    thrust::copy(pos.begin(), pos.end(), fsiBodyState_D->pos.begin());
 }
 
 // Transform the AABB defined by (min, max) - expressed in a local frame - to the absolute frame defined by (pos, rot),

@@ -37,6 +37,7 @@
 #include "chrono_fsi/sph/physics/SphMarkerType.cuh"
 #include "chrono_fsi/sph/physics/SphWorldLayout.h"
 #include "chrono_fsi/sph/utils/SphUtilsDevice.cuh"
+#include "chrono_fsi/sph/utils/SphUtilsTypeConvert.cuh"
 
 namespace chrono {
 namespace fsi {
@@ -397,6 +398,16 @@ struct FsiDataManager {
     thrust::device_vector<Real4> world_pos;  ///< allocated only for world-space device views
     const thrust::device_vector<Real4>& WorldPositions();
 
+    /// Record the exchanged world position before converting to solver precision.
+    void SetBodyPosition(size_t index, const ChVector3d& pos) {
+        if (streaming)
+            m_body_pos_world[index] = pos;
+        fsiBodyState_H->pos[index] = ToReal3(pos - terrain_origin);
+    }
+
+    /// Express the last exchanged body positions in the new terrain frame.
+    void RebaseBodyPositions(const ChVector3d& origin);
+
     // FSI solid activity domains
     Real active_radius = 0;                           ///< rigid-body cylinder radius (zero disables)
     bool has_ad;                                      ///< use active boxes
@@ -464,6 +475,8 @@ struct FsiDataManager {
     thrust::device_vector<Real> accelerationTimeStepD;    ///< Courant time step for acceleration - unsorted
 
   private:
+    std::vector<ChVector3d> m_body_pos_world;  ///< Allocated only for streaming terrain.
+
     // Memory management parameters
     uint m_max_extended_particles;  ///< Maximum number of extended particles seen so far
     uint m_resize_counter;          ///< Counter for number of resizes since last shrink
