@@ -12,6 +12,12 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Reproducible neighbor order for lazy CRM beds · [PR #7](https://github.com/Huzaifg/chrono/pull/7)
+
+- Lazy windows use each particle’s original tile and lattice site to break ties within a search cell.
+- The solver caches the order between tile exchanges. Ordinary beds keep their existing search path.
+- Matched CUDA tests reproduced fully resident vehicle loads and soil state bit for bit with the same lattice and search schedule.
+
 ### Shared CRM terrain for multiple vehicles · [PR #6](https://github.com/Huzaifg/chrono/pull/6)
 
 - Create one lazy terrain window with a center per vehicle and an odd grid width that covers their maximum spread.

@@ -596,7 +596,8 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
 
     // The extra entry lets the exclusive scan return the total in its last slot.
     extendedActivityIdentifierOriginalD.resize(num_all_markers + 1, 0);
-    prefixSumExtendedActivityIdD.resize(num_all_markers + 1);
+    if (terrain_order.empty())
+        prefixSumExtendedActivityIdD.resize(num_all_markers + 1);
     activeListD.resize(num_all_markers, 1);
 
     // Number of neighbors for the particle of given index
@@ -1107,7 +1108,7 @@ size_t FsiDataManager::GetCurrentGPUMemoryUsage() const {
     total_bytes += activityIdentifierOriginalD.capacity() * sizeof(int32_t);
     total_bytes += activityIdentifierSortedD.capacity() * sizeof(int32_t);
     total_bytes += extendedActivityIdentifierOriginalD.capacity() * sizeof(int32_t);
-    total_bytes += prefixSumExtendedActivityIdD.capacity() * sizeof(uint);
+    total_bytes += (prefixSumExtendedActivityIdD.capacity() + terrain_order.capacity()) * sizeof(uint);
     total_bytes += activeListD.capacity() * sizeof(uint);
     total_bytes += numNeighborsPerPart.capacity() * sizeof(uint);
     total_bytes += neighborList.capacity() * sizeof(uint);

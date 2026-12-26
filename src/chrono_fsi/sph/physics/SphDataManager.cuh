@@ -392,6 +392,7 @@ struct FsiDataManager {
     thrust::device_vector<int3> flex2D_Nodes_D;  ///< node indices for each 2-D flex face (device)
 
     // Streaming terrain
+    thrust::device_vector<uint> terrain_order;  ///< canonical rank to solver slot for lazy soil and bottom markers
     bool streaming = false;                 ///< the active window can be centered at the world origin
     size_t terrain_bytes = 0;               ///< device storage owned by the terrain window
     ChVector3d terrain_origin = VNULL;       ///< world location of the streaming window's local frame

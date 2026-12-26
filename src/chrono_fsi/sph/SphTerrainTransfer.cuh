@@ -30,6 +30,46 @@ __global__ void InitializeSources(Source* sources, int live, int soil, const Til
     }
 }
 
+// Original sites are unique. A complete set maps directly to dense tile ranks.
+__global__ void DirectOrder(int n, const Source* sources, int soil, Tile center, int span, const int* lookup, uint* order, int* missing) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    const auto& src = sources[i];
+    int64_t x = int64_t(src.tile.x) - center.x + span / 2;
+    int64_t y = int64_t(src.tile.y) - center.y + span / 2;
+    int tile = x >= 0 && y >= 0 && x < span && y < span ? lookup[y * span + x] : -1;
+    if (tile < 0 || uint(src.ordinal) >= uint(soil)) {
+        atomicExch(missing, 1);
+        return;
+    }
+    int j = tile * soil + src.ordinal;
+    order[j] = i;
+}
+
+__global__ void SourceOrdinals(int n, const Source* sources, int* ordinal, int* permutation) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        ordinal[i] = sources[i].ordinal;
+        permutation[i] = i;
+    }
+}
+
+// Bias signed coordinates so the unsigned key sorts by (x, y).
+__global__ void SourceTiles(int n, const Source* sources, const int* permutation, uint64_t* tiles) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        auto t = sources[permutation[i]].tile;
+        tiles[i] = (uint64_t(uint(t.x) ^ 0x80000000u) << 32) | (uint(t.y) ^ 0x80000000u);
+    }
+}
+
+__global__ void FloorOrder(int n, int wall, const int* slots, uint* order, int soil) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        order[soil + i] = soil + (slots ? slots[i / wall] * wall + i % wall : i);
+}
+
 struct Parcel {
     State state;
     Source source;
@@ -330,7 +370,7 @@ void ResizeBed(FsiDataManager& mgr, int live, int walls, int capacity, int max_w
     resize(mgr.activityIdentifierOriginalD);
     resize(mgr.activityIdentifierSortedD);
     resize(mgr.extendedActivityIdentifierOriginalD, 1);
-    resize(mgr.prefixSumExtendedActivityIdD, 1);
+    mgr.terrain_order.reserve(size_t(capacity) + max_walls);
     resize(mgr.activeListD);
     resize(mgr.numNeighborsPerPart, 1);
     int delta = live - int(c.numFluidMarkers);
@@ -370,6 +410,57 @@ class SpatialTransfer {
         thrust::copy(slots.begin(), slots.end(), locations.begin());
         InitializeSources<<<Blocks(live), 256>>>(Raw(sources), live, grid.soil, Raw(locations), Raw(datums));
         Check(gpuGetLastError());
+    }
+
+    // Reuse transfer scratch only after the exchange has consumed the hole list.
+    void UpdateOrder(FsiDataManager& mgr, const std::vector<Tile>& slots, SharedLayout& layout, Tile center) {
+        const int span = layout.span ? layout.span : grid.side;
+        const int walls = int(slots.size()) * grid.wall;
+        auto& ranks = mgr.terrain_order;
+        ranks.resize(live + walls);
+
+        // Shared slots are already in tile order. A single window stores tiles in a ring.
+        const bool full_count = live == int(slots.size()) * grid.soil;
+        auto& ring = layout.source;
+        if (!layout.span)
+            ring.resize(slots.size());
+        if (full_count)
+            layout.lookup.assign(size_t(span) * span, -1);
+        for (int i = 0; i < int(slots.size()); ++i) {
+            Tile local = slots[i] - center;
+            int x = local.x + span / 2;
+            int y = local.y + span / 2;
+            int rank = layout.span ? i : x * span + y;
+            if (full_count)
+                layout.lookup[y * span + x] = rank;
+            if (!layout.span)
+                ring[rank] = i;
+        }
+        if (!layout.span)
+            level_source.assign(ring.begin(), ring.end());
+        FloorOrder<<<Blocks(walls), 256>>>(walls, grid.wall, layout.span ? nullptr : Raw(level_source), Raw(ranks), live);
+        Check(gpuGetLastError());
+
+        if (full_count) {
+            lookup.assign(layout.lookup.begin(), layout.lookup.end());
+            keys[0] = 0;
+            DirectOrder<<<Blocks(live), 256>>>(live, Raw(sources), grid.soil, center, span, Raw(lookup), Raw(ranks), Raw(keys));
+            Check(gpuGetLastError());
+            if (!keys[0])
+                return;
+        }
+        if (!live)
+            return;
+
+        // A pile can contain sites from evicted tiles. Sort by ordinal, then stably by full source coordinates.
+        thrust::device_vector<uint64_t> tile_keys(live);
+        SourceOrdinals<<<Blocks(live), 256>>>(live, Raw(sources), Raw(keys), Raw(holes));
+        Check(gpuGetLastError());
+        thrust::sort_by_key(keys.begin(), keys.begin() + live, holes.begin());
+        SourceTiles<<<Blocks(live), 256>>>(live, Raw(sources), Raw(holes), Raw(tile_keys));
+        Check(gpuGetLastError());
+        thrust::stable_sort_by_key(tile_keys.begin(), tile_keys.end(), holes.begin());
+        thrust::copy_n(holes.begin(), live, ranks.begin());
     }
 
     size_t Bytes() const {

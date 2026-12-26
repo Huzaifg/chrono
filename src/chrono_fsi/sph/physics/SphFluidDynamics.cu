@@ -15,7 +15,10 @@
 // Class for performing time integration in fluid system.
 // =============================================================================
 
+#include <thrust/copy.h>
 #include <thrust/execution_policy.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <thrust/scan.h>
 #include <thrust/logical.h>
 
@@ -325,12 +328,35 @@ void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkers
 
 // -----------------------------------------------------------------------------
 
+namespace {
+struct TerrainSlot {
+    const uint* order;
+    uint count;
+    __host__ __device__ uint operator()(uint i) const { return i < count ? order[i] : i; }
+};
+
+struct IsExtended {
+    const int32_t* flags;
+    __host__ __device__ bool operator()(uint i) const { return flags[i] == 1; }
+};
+}  // namespace
+
 bool SphFluidDynamics::CheckActivityArrayResize() {
     auto& counters = *m_data_mgr.countersH;
     const auto& flags = m_data_mgr.extendedActivityIdentifierOriginalD;
-    auto& offsets = m_data_mgr.prefixSumExtendedActivityIdD;
-    thrust::exclusive_scan(thrust::device, flags.begin(), flags.end(), offsets.begin(), 0u);
-    counters.numExtendedParticles = offsets.back();
+    if (!m_data_mgr.terrain_order.empty()) {
+        // Select in source order without rearranging any physical state.
+        const auto& order = m_data_mgr.terrain_order;
+        TerrainSlot slot{thrust::raw_pointer_cast(order.data()), uint(order.size())};
+        auto first = thrust::make_transform_iterator(thrust::make_counting_iterator(0u), slot);
+        auto out = m_data_mgr.activeListD.begin();
+        auto end = thrust::copy_if(thrust::device, first, first + counters.numAllMarkers, out, IsExtended{thrust::raw_pointer_cast(flags.data())});
+        counters.numExtendedParticles = end - out;
+    } else {
+        auto& offsets = m_data_mgr.prefixSumExtendedActivityIdD;
+        thrust::exclusive_scan(thrust::device, flags.begin(), flags.end(), offsets.begin(), 0u);
+        counters.numExtendedParticles = offsets.back();
+    }
 
     // Keep periodic shrinking for partial beds and resize when the full bed becomes active again.
     return counters.numExtendedParticles < counters.numAllMarkers ||

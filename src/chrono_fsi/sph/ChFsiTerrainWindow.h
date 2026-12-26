@@ -36,6 +36,8 @@ class ChFsiFluidSystemSPH;
 /// Keep the rigid-body active cylinders enabled and allow room for two kernel supports and any overhang.
 /// Material tiles cannot be evicted with more than one tile width of overhang. The bed has no lateral walls.
 /// Lazy ownership assigns soil to tiles by position at each shift. Keep moving soil inside the resident window.
+/// Lazy beds traverse equal-cell neighbors in original tile and lattice order, independent of slot reuse.
+/// Compare against the same lattice order and neighbor search schedule when checking reproducibility.
 /// Lazy shifts may change particle indices and counts. Reacquire marker views after a shift.
 /// Forces and free-surface flags are valid again after the next solver step.
 class CH_FSI_API ChFsiTerrainWindow {
