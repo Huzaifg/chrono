@@ -410,6 +410,7 @@ class ChFsiTerrainWindow::Impl {
             if (positions->empty() || cfg.ownership != Ownership::LAZY || span < n || span % 2 == 0 || int64_t(span) * span > INT_MAX || span > INT_MAX / cells - 2)
                 throw std::invalid_argument("Shared CRM requires centers, lazy ownership and an odd search span covering every request.");
             layout.span = span;
+            requests.reserve(positions->size());
             for (const auto& pos : *positions)
                 requests.push_back(Index(pos));
             pending.resize(requests.size());

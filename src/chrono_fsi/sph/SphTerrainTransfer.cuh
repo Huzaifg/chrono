@@ -512,19 +512,20 @@ class SpatialTransfer {
                 Check(gpuGetLastError());
             }
         }
-        auto updated = layout ? layout->slots : slots;
+        std::vector<Tile> ring_slots;
         const auto& destinations = layout ? layout->incoming : outgoing;
         if (layout) {
             level_source.assign(layout->source.begin(), layout->source.end());
-            int count = int(updated.size()) * grid.columns;
+            int count = int(layout->slots.size()) * grid.columns;
             compact_levels.resize(count);
             GatherLevels<<<Blocks(count), 256>>>(count, grid.columns, Raw(level_source), heights, levels, Raw(compact_levels));
             Check(gpuGetLastError());
             Check(gpuMemcpyAsync(heights, Raw(compact_levels), count * sizeof(Real), gpuMemcpyDeviceToDevice, 0));
         } else {
+            ring_slots = slots;
             for (size_t j = 0; j < strip.size(); ++j) {
                 int s = outgoing[j];
-                updated[s] = strip[j];
+                ring_slots[s] = strip[j];
                 Check(gpuMemcpyAsync(heights + s * grid.columns, levels + j * grid.columns, grid.columns * sizeof(Real), gpuMemcpyDeviceToDevice, 0));
             }
         }
@@ -540,6 +541,7 @@ class SpatialTransfer {
             Check(gpuGetLastError());
             first += part.patch.Count();
         }
+        const auto& updated = layout ? layout->slots : ring_slots;
         std::vector<double> vertical(updated.size());
         for (size_t s = 0; s < updated.size(); ++s)
             vertical[s] = elevations[s].datum;

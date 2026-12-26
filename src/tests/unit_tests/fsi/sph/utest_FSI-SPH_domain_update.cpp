@@ -248,6 +248,12 @@ void TestSharedWindows() {
     };
     auto before = snapshot();
     bool valid = !window.SynchronizeWindows(centers);
+    try {
+        window.SynchronizeWindows({ChVector3d(0.25, 0, 0), VNULL});
+        valid = false;
+    } catch (const std::out_of_range&) {
+        valid &= !window.SynchronizeWindows(centers) && window.GetNumResidentTiles() == 25;
+    }
     for (int i : {1, 2, 3, 4, 5, 4, 3, 2, 1, 0}) {
         centers[0].x() = i * 0.125;
         centers[1].x() = -centers[0].x();

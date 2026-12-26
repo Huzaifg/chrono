@@ -28,7 +28,7 @@ namespace sph {
 
 class ChFsiFluidSystemSPH;
 
-/// A square CRM bed following a rover in world XY. Material ownership is the default.
+/// A CRM bed following one or more vehicles in world XY. A single window defaults to material ownership.
 /// The GPU holds the window and transfer strips. Older changed tiles spill losslessly to temporary files.
 /// Only scratch storage grows with the route. Keep the window alive throughout the simulation.
 ///
@@ -36,7 +36,7 @@ class ChFsiFluidSystemSPH;
 /// Keep the rigid-body active cylinders enabled and allow room for two kernel supports and any overhang.
 /// Material tiles cannot be evicted with more than one tile width of overhang. The bed has no lateral walls.
 /// Lazy ownership assigns soil to tiles by position at each shift. Keep moving soil inside the resident window.
-/// Lazy shifts may change particle indices and counts. Reacquire marker views after Synchronize.
+/// Lazy shifts may change particle indices and counts. Reacquire marker views after a shift.
 /// Forces and free-surface flags are valid again after the next solver step.
 class CH_FSI_API ChFsiTerrainWindow {
   public:
@@ -93,9 +93,10 @@ class CH_FSI_API ChFsiTerrainWindow {
     /// Create the bed and bottom on an empty CRM system before FSI initialization. Disable free flow and settling.
     /// Surface elevation is sampled only for resident and incoming tiles. Material parameters are uniform.
     ChFsiTerrainWindow(ChFsiFluidSystemSPH& sph, const Config& config, const ChVector3d& center);
-    /// Follow several centers on one lazy bed. Each requests tiles_per_side squared tiles.
-    /// Shared tiles exist once, including their deformation history. The odd domain_tiles sets
-    /// the side of the common search grid in tiles, excluding guards. It must fit the union.
+
+    /// Follow a fixed number of centers on one lazy bed. Each requests a square of tiles_per_side by tiles_per_side.
+    /// Overlapping requests share soil and bottom markers. Choose an odd domain_tiles wide enough
+    /// to enclose all windows at their maximum separation, excluding guard tiles.
     ChFsiTerrainWindow(ChFsiFluidSystemSPH& sph, const Config& config, const std::vector<ChVector3d>& centers, int domain_tiles);
     ~ChFsiTerrainWindow();
 
