@@ -784,7 +784,7 @@ std::string ChFsiFluidSystemSPH::GetSphIntegrationSchemeString() const {
 void ChFsiFluidSystemSPH::LoadSolidStates(const std::vector<FsiBodyState>& body_states) {
     size_t num_bodies = body_states.size();
     for (size_t i = 0; i < num_bodies; i++) {
-        m_data_mgr->fsiBodyState_H->pos[i] = ToReal3(body_states[i].pos - m_data_mgr->terrain_origin);
+        m_data_mgr->SetBodyPosition(i, body_states[i].pos);
         m_data_mgr->fsiBodyState_H->lin_vel[i] = ToReal3(body_states[i].lin_vel);
         m_data_mgr->fsiBodyState_H->lin_acc[i] = ToReal3(body_states[i].lin_acc);
         m_data_mgr->fsiBodyState_H->rot[i] = ToReal4(body_states[i].rot);
@@ -821,7 +821,7 @@ void ChFsiFluidSystemSPH::LoadSolidStates(const std::vector<FsiBodyState>& body_
     {
         size_t num_bodies = body_states.size();
         for (size_t i = 0; i < num_bodies; i++) {
-            m_data_mgr->fsiBodyState_H->pos[i] = ToReal3(body_states[i].pos - m_data_mgr->terrain_origin);
+            m_data_mgr->SetBodyPosition(i, body_states[i].pos);
             m_data_mgr->fsiBodyState_H->lin_vel[i] = ToReal3(body_states[i].lin_vel);
             m_data_mgr->fsiBodyState_H->lin_acc[i] = ToReal3(body_states[i].lin_acc);
             m_data_mgr->fsiBodyState_H->rot[i] = ToReal4(body_states[i].rot);
@@ -2172,6 +2172,12 @@ void ChFsiFluidSystemSPH::OnExchangeSolidForces() {
 void ChFsiFluidSystemSPH::OnExchangeSolidStates() {
     if (m_num_rigid_bodies == 0 && m_num_flex1D_meshes == 0 && m_num_flex2D_meshes == 0)
         return;
+
+    // Sequential coupling can exchange poses before the window rebuilds the sort map.
+    if (m_data_mgr->streaming && (m_frame == 0 || m_force_proximity_search)) {
+        m_bce_mgr->UpdateBodyMarkerStateInitial();
+        return;
+    }
 
     m_bce_mgr->UpdateBodyMarkerState();
     m_bce_mgr->UpdateMeshMarker1DState();

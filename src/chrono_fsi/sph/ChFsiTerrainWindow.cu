@@ -13,22 +13,31 @@
 #include "chrono_fsi/sph/ChFsiTerrainWindow.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <list>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include <thrust/binary_search.h>
+#include <thrust/copy.h>
+#include <thrust/fill.h>
+#include <thrust/gather.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/sort.h>
 
 #include "chrono/gpu/ChGpuRuntime.h"
 #include "chrono_fsi/sph/ChFsiFluidSystemSPH.h"
 #include "chrono_fsi/sph/physics/SphBceManager.cuh"
 #include "chrono_fsi/sph/physics/SphDataManager.cuh"
+#include "chrono_fsi/sph/physics/SphGeneral.cuh"
 #include "chrono_fsi/sph/utils/SphTerrainCache.h"
-#include "chrono_fsi/sph/utils/SphUtilsTypeConvert.cuh"
 
 namespace chrono {
 namespace fsi {
@@ -60,17 +69,24 @@ template <class T>
 struct Staging {
     T* host = nullptr;
     T* device = nullptr;
+    size_t capacity = 0;
     Staging() = default;
     Staging(const Staging&) = delete;
     Staging& operator=(const Staging&) = delete;
 
-    void Allocate(size_t count) {
-        Check(gpuMalloc(&device, count * sizeof(T)));
+    void Reserve(size_t count) {
+        if (count <= capacity)
+            return;
+        Staging next;
+        Check(gpuMalloc(&next.device, count * sizeof(T)));
 #if defined(__HIPCC__)
-        Check(hipHostMalloc(reinterpret_cast<void**>(&host), count * sizeof(T)));
+        Check(hipHostMalloc(reinterpret_cast<void**>(&next.host), count * sizeof(T)));
 #else
-        Check(cudaMallocHost(reinterpret_cast<void**>(&host), count * sizeof(T)));
+        Check(cudaMallocHost(reinterpret_cast<void**>(&next.host), count * sizeof(T)));
 #endif
+        std::swap(host, next.host);
+        std::swap(device, next.device);
+        capacity = count;
     }
     ~Staging() {
         if (device)
@@ -362,6 +378,8 @@ T* Raw(thrust::device_vector<T>& v) {
     return thrust::raw_pointer_cast(v.data());
 }
 
+#include "chrono_fsi/sph/SphTerrainTransfer.cuh"
+
 }  // namespace
 
 class ChFsiTerrainWindow::Impl {
@@ -388,10 +406,17 @@ class ChFsiTerrainWindow::Impl {
         pitch = cells * spacing;
         first = center = prepared = Index(position);
         int capacity = 2 * n - 1;
-        staging.Allocate(size_t(capacity) * grid.soil);
-        outgoing.resize(size_t(capacity) * grid.soil);
-        heights.Allocate(size_t(capacity) * columns);
-        flags.Allocate(capacity);
+        stats.peak_particles = grid.total_soil;
+        if (config.ownership == Ownership::MATERIAL) {
+            flags.Reserve(capacity);
+            staging.Reserve(size_t(capacity) * grid.soil);
+            outgoing.resize(size_t(capacity) * grid.soil);
+        } else {
+            if (config.extra_particles > size_t(INT_MAX) - grid.total_soil - size_t(n) * n * grid.wall)
+                throw std::overflow_error("CRM spatial capacity exceeds the marker index range.");
+            spatial = std::make_unique<SpatialTransfer>(grid, config);
+        }
+        heights.Reserve(size_t(capacity) * columns);
         strip.reserve(capacity);
         slots.resize(n * n);
         elevations.resize(n * n);
@@ -399,7 +424,8 @@ class ChFsiTerrainWindow::Impl {
         std::vector<Real> initial_z;
         if (cfg.vertical_origin_step > 0) {
             initial_z.resize(grid.total_soil);
-            offsets.Allocate(2 * n * n);
+            if (!spatial)
+                offsets.Reserve(2 * n * n);
         }
         std::vector<Real> levels(n * n * columns);
         for (int i = 0; i < n * n; ++i) {
@@ -449,8 +475,19 @@ class ChFsiTerrainWindow::Impl {
                 }
             }
         }
+        if (spatial) {
+            anchors.reserve(spatial->capacity);
+            if (!initial_z.empty())
+                local_z.reserve(spatial->capacity);
+            spatial->Initialize(slots, elevations);
+        }
         anchors.assign(initial.begin(), initial.end());
         local_z.assign(initial_z.begin(), initial_z.end());
+        if (spatial) {
+            anchors.resize(spatial->capacity);
+            if (!initial_z.empty())
+                local_z.resize(spatial->capacity);
+        }
         const auto& h = *mgr.sphMarkers_H;
         std::vector<State> column;
         column.reserve(cfg.layers + bottom);
@@ -468,9 +505,9 @@ class ChFsiTerrainWindow::Impl {
     ~Impl() { gpuStreamSynchronize(transfer.stream); }
 
     size_t GetDeviceBytes() const {
-        size_t capacity = 2 * grid.side - 1;
-        size_t staging_bytes = capacity * (grid.soil * sizeof(State) + grid.columns * sizeof(Real) + sizeof(unsigned int));
-        staging_bytes += (local_z.capacity() + (offsets.device ? 2 * slots.size() : 0)) * sizeof(Real);
+        size_t staging_bytes = heights.capacity * sizeof(Real) + flags.capacity * sizeof(unsigned int);
+        staging_bytes += spatial ? spatial->Bytes() : staging.capacity * sizeof(State);
+        staging_bytes += (local_z.capacity() + offsets.capacity) * sizeof(Real);
         return staging_bytes + (outgoing.capacity() + profile.capacity()) * sizeof(State) + anchors.capacity() * sizeof(Anchor) + resident_heights.capacity() * sizeof(Real);
     }
 
@@ -567,6 +604,12 @@ class ChFsiTerrainWindow::Impl {
 
     // Submit GPU copies on the simulation thread as soon as the predicted disk reads finish.
     void Stage() {
+        if (spatial) {
+            spatial->Stage(cache, strip, transfer.stream, stats);
+            sph.m_data_mgr->terrain_bytes = GetDeviceBytes();
+            staged = true;
+            return;
+        }
         for (size_t j = 0; j < strip.size(); ++j) {
             auto offset = j * grid.soil;
             if (const auto* payload = cache.Find(strip[j])) {
@@ -595,6 +638,21 @@ class ChFsiTerrainWindow::Impl {
 
         double next_z = next_elevations[Slot(target)].datum;
         ValidateRelief(next_elevations, next_z);
+        if (spatial) {
+            if (!staged) {
+                cache.Wait();
+                Stage();
+            }
+            Check(gpuStreamSynchronize(transfer.stream));
+            std::vector<int> outgoing_slots;
+            for (auto tile : strip)
+                outgoing_slots.push_back(Slot(tile));
+            auto evicted = spatial->Exchange(mgr, arrays, Raw(profile), Raw(resident_heights), heights.device, slots, strip, outgoing_slots, next_elevations, center, target,
+                                             Slot(center), current_z, next_z, stats, exchange_incomplete);
+            mgr.terrain_bytes = GetDeviceBytes();
+            Finish(target, next_z, prefetched, std::move(evicted));
+            return;
+        }
         if (offsets.device) {
             for (size_t j = 0; j < slots.size(); ++j) {
                 offsets.host[j] = Real(elevations[j].datum - current_z);
@@ -650,6 +708,11 @@ class ChFsiTerrainWindow::Impl {
             Check(gpuGetLastError());
         }
         Check(gpuStreamSynchronize(0));
+        Finish(target, next_z, prefetched, std::move(evicted));
+    }
+
+    void Finish(Tile target, double next_z, bool prefetched, std::list<SphTerrainCache::Entry> evicted) {
+        auto& mgr = *sph.m_data_mgr;
         size_t restored = cache.Commit(strip, std::move(evicted));
         stats.restored += restored;
         stats.generated += strip.size() - restored;
@@ -658,14 +721,10 @@ class ChFsiTerrainWindow::Impl {
         for (auto tile : strip)
             slots[Slot(tile)] = tile;
 
-        // Parallel coupling uses the already-loaded rigid markers before the next state exchange.
         current_z = next_z;
         elevations.swap(next_elevations);
-        mgr.terrain_origin = Origin(target, current_z);
-        auto& pos = mgr.fsiBodyState_H->pos;
-        for (size_t i = 0; i < sph.m_bodies.size(); ++i)
-            pos[i] = ToReal3(sph.m_bodies[i].fsi_body->body->GetPos() - mgr.terrain_origin);
-        thrust::copy(pos.begin(), pos.end(), mgr.fsiBodyState_D->pos.begin());
+        // Concurrent coupling may already have advanced the bodies past the last exchange.
+        mgr.RebaseBodyPositions(Origin(target, current_z));
         sph.m_bce_mgr->UpdateBodyMarkerStateInitial();
 
         stats.cached_tiles = cache.Size();
@@ -689,7 +748,7 @@ class ChFsiTerrainWindow::Impl {
             throw std::logic_error("Initialize the FSI system before moving the terrain window.");
         auto& mgr = *sph.m_data_mgr;
         auto& p = sph.GetParams();
-        if (mgr.has_ad || mgr.countersH->numFsiNodes1D || mgr.countersH->numFsiNodes2D || mgr.countersH->numFluidMarkers != unsigned(grid.total_soil) ||
+        if (mgr.has_ad || mgr.countersH->numFsiNodes1D || mgr.countersH->numFsiNodes2D || mgr.countersH->numFluidMarkers != unsigned(spatial ? spatial->live : grid.total_soil) ||
             mgr.countersH->numBoundaryMarkers != unsigned(grid.wall * slots.size()) || !mgr.active_radius || sph.ActiveDomainsSuspended())
             throw std::logic_error("Streaming requires an isolated CRM bed with rigid active cylinders only.");
         if (cache.Ready() && !staged)
@@ -733,6 +792,7 @@ class ChFsiTerrainWindow::Impl {
     double current_z = 0;
     Staging<Real> offsets;
     thrust::device_vector<Real> local_z;
+    std::unique_ptr<SpatialTransfer> spatial;
     SphTerrainCache cache;
     bool staged = true;
     thrust::device_vector<Real> resident_heights;
@@ -763,7 +823,7 @@ double ChFsiTerrainWindow::GetSpacing() const {
 }
 
 size_t ChFsiTerrainWindow::GetNumSPHParticles() const {
-    return m_impl->grid.total_soil;
+    return m_impl->spatial ? m_impl->spatial->live : m_impl->grid.total_soil;
 }
 
 size_t ChFsiTerrainWindow::GetNumBoundaryBCEMarkers() const {

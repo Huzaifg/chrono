@@ -27,15 +27,23 @@ namespace sph {
 
 class ChFsiFluidSystemSPH;
 
-/// A square CRM bed following a rover in world XY. Tiles retain their material particles across boundaries.
+/// A square CRM bed following a rover in world XY. Material ownership is the default.
 /// The GPU holds the window and transfer strips. Older changed tiles spill losslessly to temporary files.
 /// Only scratch storage grows with the route. Keep the window alive throughout the simulation.
 ///
 /// The solver uses a local frame. Supply world coordinates and use GetParticlePositions for double-precision output.
 /// Keep the rigid-body active cylinders enabled and allow room for two kernel supports and any overhang.
-/// Tiles with more than one tile width of overhang cannot be evicted. The bed has no lateral walls.
+/// Material tiles cannot be evicted with more than one tile width of overhang. The bed has no lateral walls.
+/// Lazy ownership assigns soil to tiles by position at each shift. Keep moving soil inside the resident window.
+/// Lazy shifts may change particle indices and counts. Reacquire marker views after Synchronize.
+/// Forces and free-surface flags are valid again after the next solver step.
 class CH_FSI_API ChFsiTerrainWindow {
   public:
+    enum class Ownership {
+        MATERIAL,  ///< Keep each particle with its original tile.
+        LAZY       ///< Evict particles by current position and reuse their slots for incoming soil.
+    };
+
     struct Config {
         int tile_cells = 32;       ///< columns along each side of a tile, in SPH spacings
         int tiles_per_side = 9;    ///< odd number of tiles along X and Y
@@ -58,6 +66,9 @@ class CH_FSI_API ChFsiTerrainWindow {
         /// The height callback returns world Z. min_height and max_height must bound all resident
         /// surface samples relative to the rounded origin.
         double vertical_origin_step = 0;
+
+        Ownership ownership = Ownership::MATERIAL;
+        size_t extra_particles = 0;  ///< Lazy mode permits this many particles above the initial count. Exceeding the limit rejects the shift.
     };
 
     struct Stats {
@@ -68,10 +79,14 @@ class CH_FSI_API ChFsiTerrainWindow {
         size_t cached_tiles = 0;      ///< changed tiles outside the window, including disk
         size_t cached_bytes = 0;      ///< allocated capacity of retained payloads in RAM
         size_t uploaded_bytes = 0;    ///< streamed height samples and returning particle states
-        size_t downloaded_bytes = 0;  ///< evicted particle states
+        size_t downloaded_bytes = 0;  ///< evicted particle states and missing indices
         size_t disk_tiles = 0;        ///< cached tiles assigned to disk, including pending writes
         size_t disk_bytes = 0;        ///< compressed payload assigned to disk
         size_t disk_restores = 0;     ///< tiles reinstalled from disk
+        size_t spatial_out = 0;       ///< cumulative particles evicted in lazy mode
+        size_t spatial_in = 0;        ///< cumulative particles loaded in lazy mode
+        size_t relocations = 0;       ///< retained particle states rewritten in full
+        size_t peak_particles = 0;    ///< largest resident soil population
     };
 
     /// Create the bed and bottom on an empty CRM system before FSI initialization. Disable free flow and settling.
@@ -87,7 +102,7 @@ class CH_FSI_API ChFsiTerrainWindow {
     /// Original particle spacing in meters, before conversion to solver precision.
     double GetSpacing() const;
 
-    /// Number of resident soil particles, excluding boundary markers.
+    /// Current resident soil population, excluding boundary markers.
     size_t GetNumSPHParticles() const;
 
     /// Number of resident bottom markers.

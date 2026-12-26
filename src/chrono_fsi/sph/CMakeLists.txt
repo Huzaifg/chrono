@@ -111,6 +111,7 @@ set(FSISPH_BASE_FILES
     ChFsiParamsSPH.h
     ChFsiProblemSPH.h
     ChFsiTerrainWindow.h
+    SphTerrainTransfer.cuh
     ChFsiTerrainWindow.cu
     ChFsiSystemSPH.h
     ChFsiInterfaceSPH.h
