@@ -409,12 +409,18 @@ __device__ inline int reduceGridIndex(int i, int n, bool periodic) {
     return (i < 0) ? 0 : (i >= n) ? n - 1 : i;
 }
 
-__device__ inline uint calcGridHash(int3 gridPos) {
+__device__ inline int3 reduceGridPos(int3 gridPos) {
     gridPos.x = reduceGridIndex(gridPos.x, paramsD.gridSize.x, paramsD.x_periodic);
     gridPos.y = reduceGridIndex(gridPos.y, paramsD.gridSize.y, paramsD.y_periodic);
     gridPos.z = reduceGridIndex(gridPos.z, paramsD.gridSize.z, paramsD.z_periodic);
 
-    return gridPos.z * paramsD.gridSize.y * paramsD.gridSize.x + gridPos.y * paramsD.gridSize.x + gridPos.x;
+    return gridPos;
+}
+
+template <class Key = uint>
+__device__ inline Key calcGridHash(int3 gridPos) {
+    int3 c = reduceGridPos(gridPos);
+    return (Key(c.z) * paramsD.gridSize.y + c.y) * paramsD.gridSize.x + c.x;
 }
 
 __device__ inline uint calcCellID(int3 cellPos) {

@@ -15,9 +15,12 @@
 // Base class for processing proximity in fsi system.
 // =============================================================================
 
+#include <thrust/copy.h>
+#include <thrust/execution_policy.h>
+#include <thrust/fill.h>
+#include <thrust/iterator/counting_iterator.h>
 #include <thrust/scan.h>
 #include <thrust/sort.h>
-#include <fstream>
 #include "chrono_fsi/sph/physics/SphCollisionSystem.cuh"
 #include "chrono_fsi/sph/physics/SphGeneral.cuh"
 #include "chrono_fsi/sph/utils/SphUtilsDevice.cuh"
@@ -51,19 +54,15 @@ __global__ void fillActiveListD(const uint* __restrict__ prefixSum, const int32_
     }
 }
 
-// calcHashD :
-// 1. Get particle index determined by the block and thread we are in.
-// 2. From x, y, z position, determine which bin it is in.
-// 3. Calculate hash from bin index.
-// 4. Store hash and particle index associated with it.
-// Again only the active particles are stored upfront in gridMarkerHashD and gridMarkerIndexD
-__global__ void calcHashD(uint* gridMarkerHashD,    // gridMarkerHash Store particle hash here
-                          uint* gridMarkerIndexD,   // gridMarkerIndex Store particle index here
-                          const uint* activeListD,  // active list
-                          const Real4* posRad,      // positions of all particles (SPH and BCE)
-                          const Real4* rhoPresMu,   // densities of all particles (SPH and BCE)
+// Sort by world and cell, preserving the original order within canonical cells.
+template <class Key>
+__global__ void calcHashD(Key* gridMarkerHashD,
+                          uint* gridMarkerIndexD,
+                          const uint* activeListD,
+                          const Real4* posRad,
+                          const Real4* rhoPresMu,
                           const uint* rigid_body_ids,
-                          uint numActive,  // number of active particles
+                          uint numActive,
                           volatile bool* error_flag) {
     // Calculate the index of where the particle is stored in posRad.
     uint globalIndex = blockIdx.x * blockDim.x + threadIdx.x;
@@ -85,28 +84,14 @@ __global__ void calcHashD(uint* gridMarkerHashD,    // gridMarkerHash Store part
         return;
     }
 
-    // Get x,y,z bin index in grid
-    int3 gridPos = calcGridPos(p);
-    // Calculate a hash from the bin index
-    uint hash = calcGridHash(gridPos);
-
-    // The per-cell arrays are indexed with this hash, so it must lie inside the grid. The bin
-    // reduction in calcGridHash makes that true for any input; this checks it rather than
-    // trusting it, because an out-of-range hash writes outside those arrays with no other
-    // symptom (no fault, no diagnostic, plausible results).
-    uint numCells = (uint)(paramsD.gridSize.x * paramsD.gridSize.y * paramsD.gridSize.z);
-    if (hash >= numCells) {
-        printf("[calcHashD] index %u (%f %f %f) produced cell hash %u outside the grid (%u cells)\n",  //
-               index, p.x, p.y, p.z, hash, numCells);
+    const auto& worlds = countersD.worlds;
+    Key hash = calcGridHash<Key>(calcGridPos(p));
+    if (hash >= worlds.cells_per_world) {
+        printf("[calcHashD] index %u (%f %f %f) produced an invalid cell key\n", index, p.x, p.y, p.z);
         *error_flag = true;
         return;
     }
-
-    // Store grid hash
-    // grid hash is a scalar cell ID
-    const auto& worlds = countersD.worlds;
     gridMarkerHashD[globalIndex] = worlds.CellKey(worlds.WorldOf(index, rigid_body_ids), hash);
-    // Store particle index associated to the hash we stored in gridMarkerHashD
     gridMarkerIndexD[globalIndex] = index;
 }
 
@@ -219,99 +204,248 @@ __global__ void reorderDataD(const uint* __restrict__ gridMarkerIndexD,
 
 // =============================================================================
 
-__global__ void neighborSearchNum(const Real4* sortedPosRad, const uint* sorted_keys, const uint* cellStart, const uint* cellEnd, const uint numActive, uint* numNeighborsPerPart) {
-    uint index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= numActive) {
-        return;
+namespace {
+
+// Each occupied block owns 64 consecutive cell IDs. Only the directory uses global coordinates.
+using BlockKey = unsigned long long;
+constexpr uint block_side = 4;
+constexpr uint block_cells = block_side * block_side * block_side;
+constexpr uint stencil_size = 27;
+
+__device__ inline int3 stencilOffset(uint s) {
+    return mI3(int(s % 3) - 1, int(s / 3 % 3) - 1, int(s / 9) - 1);
+}
+
+__device__ inline bool inBounds(int3 c) {
+    return c.x >= paramsD.minBounds.x && c.x <= paramsD.maxBounds.x && c.y >= paramsD.minBounds.y && c.y <= paramsD.maxBounds.y && c.z >= paramsD.minBounds.z &&
+           c.z <= paramsD.maxBounds.z;
+}
+
+struct BlockDirectory {
+    BlockKey* tags;
+    uint* block_ids;
+    uint* slots;
+    uint mask;
+
+    // Use the cell strides for block coordinates so each world has a distinct key range.
+    __device__ static BlockKey tag(BlockKey base, int3 c) {
+        const auto grid = paramsD.gridSize;
+        return base + ((BlockKey(c.z / block_side) * grid.y + c.y / block_side) * grid.x + c.x / block_side);
     }
 
-    Real3 posRadA = mR3(sortedPosRad[index]);
-    int3 gridPos = calcGridPos(posRadA);
-    const uint cell_base = countersD.worlds.CellBase(sorted_keys[index]);
-    // The kernel support radius, as in the force loops. A grid cell is at least this long, so the
-    // 3 x 3 x 3 block of cells around the particle's cell holds all its neighbors.
-    Real SuppRadii = paramsD.h_multiplier * paramsD.h;
-    Real SqRadii = SuppRadii * SuppRadii;
-    // The write pass always stores self first, even for a rigid marker outside the non-periodic grid.
-    uint j_num = 1;
+    __device__ uint hash(BlockKey key) const {
+        uint x = uint(key) ^ uint(key >> 32);
+        x ^= x >> 16;
+        x *= 0x7feb352du;
+        x ^= x >> 15;
+        x *= 0x846ca68bu;
+        return (x ^ (x >> 16)) & mask;
+    }
 
-    for (int z = -1; z <= 1; z++) {
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                int3 neighborPos = gridPos + mI3(x, y, z);
-                // Check if we need to skip this neighbor position (out of bounds for non-periodic dimensions)
-                if (neighborPos.x < paramsD.minBounds.x || neighborPos.x > paramsD.maxBounds.x || neighborPos.y < paramsD.minBounds.y || neighborPos.y > paramsD.maxBounds.y ||
-                    neighborPos.z < paramsD.minBounds.z || neighborPos.z > paramsD.maxBounds.z) {
-                    continue;
-                }
-                uint gridHash = cell_base + calcGridHash(neighborPos);
-                uint startIndex = cellStart[gridHash];
-                uint endIndex = cellEnd[gridHash];
-                for (uint j = startIndex; j < endIndex; j++) {
-                    if (j == index)
-                        continue;
-                    Real3 posRadB = mR3(sortedPosRad[j]);
-                    Real3 dist3 = Distance(posRadA, posRadB);
-                    Real dd = dist3.x * dist3.x + dist3.y * dist3.y + dist3.z * dist3.z;
-                    if (dd < SqRadii) {
-                        j_num++;
-                    }
-                }
+    __device__ void claim(BlockKey key, uint* count) const {
+        uint bin = hash(key);
+        for (;;) {
+            BlockKey old = atomicCAS(tags + bin, ULLONG_MAX, key);
+            if (old == key)
+                return;
+            if (old == ULLONG_MAX) {
+                block_ids[bin] = atomicAdd(count, 1u);
+                return;
+            }
+            bin = (bin + 1) & mask;
+        }
+    }
+
+    __device__ uint* find(BlockKey base, int3 c) const {
+        BlockKey key = tag(base, c);
+        uint bin = hash(key);
+        while (tags[bin] != key) {
+            if (tags[bin] == ULLONG_MAX)
+                return nullptr;
+            bin = (bin + 1) & mask;
+        }
+        uint local = ((c.z % block_side) * block_side + c.y % block_side) * block_side + c.x % block_side;
+        return slots + size_t(block_ids[bin]) * block_cells + local;
+    }
+};
+
+template <class Key>
+struct FirstInCell {
+    const Key* keys;
+    __device__ bool operator()(uint i) const { return i == 0 || keys[i] != keys[i - 1]; }
+};
+
+struct GridCell {
+    BlockKey base;
+    int3 pos;
+
+    template <class Key>
+    __device__ explicit GridCell(Key key) {
+        const auto grid = paramsD.gridSize;
+        base = countersD.worlds.CellBase(key);
+        Key local = key - Key(base);
+        pos.x = int(local % grid.x);
+        local /= grid.x;
+        pos.y = int(local % grid.y);
+        pos.z = int(local / grid.y);
+    }
+};
+
+template <class Key>
+__global__ void claimBlocks(uint n, const uint* starts, const Key* keys, BlockDirectory directory, uint* count, uint* owner) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    GridCell cell(keys[starts[i]]);
+    directory.claim(directory.tag(cell.base, cell.pos), count);
+    for (uint j = starts[i]; j < starts[i + 1]; ++j)
+        owner[j] = i;
+}
+
+template <class Key>
+__global__ void insertCells(uint n, const uint* starts, const Key* keys, BlockDirectory directory) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    GridCell cell(keys[starts[i]]);
+    *directory.find(cell.base, cell.pos) = i;
+}
+
+// Resolve the stencil once per occupied cell. Block allocation order never enters the particle traversal.
+template <class Key>
+__global__ void linkCells(uint n, const uint* starts, const Key* keys, BlockDirectory directory, uint* stencil) {
+    uint i = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    uint s = threadIdx.x % 32;
+    if (i >= n || s >= stencil_size)
+        return;
+    GridCell cell(keys[starts[i]]);
+    int3 c = cell.pos + stencilOffset(s);
+    const uint* slot = inBounds(c) ? directory.find(cell.base, reduceGridPos(c)) : nullptr;
+    stencil[size_t(i) * stencil_size + s] = slot ? *slot : UINT_MAX;
+}
+
+template <class Key>
+void buildSparseGrid(SparseGridData& grid, const Key* keys, uint n) {
+    grid.starts.resize(size_t(n) + 1);
+    auto first = thrust::make_counting_iterator(0u);
+    auto end = thrust::copy_if(thrust::device, first, first + n, grid.starts.begin(), FirstInCell<Key>{keys});
+    const uint cells = uint(end - grid.starts.begin());
+    grid.starts[cells] = n;
+
+    // At most one block per occupied cell. Keep the table at most half full for linear probing.
+    size_t bins = 1;
+    while (bins < size_t(cells) * 2)
+        bins *= 2;
+    grid.tags.resize(bins);
+    thrust::fill(grid.tags.begin(), grid.tags.end(), ULLONG_MAX);
+    grid.block_ids.resize(bins + 1);
+    // The final entry counts allocated blocks.
+    grid.block_ids[bins] = 0;
+    grid.owner.resize(n);
+    grid.stencil.resize(size_t(cells) * stencil_size);
+
+    BlockDirectory directory{thrust::raw_pointer_cast(grid.tags.data()), U1CAST(grid.block_ids), nullptr, uint(bins - 1)};
+    const uint threads = 256;
+    const uint blocks = (cells + threads - 1) / threads;
+    auto starts = U1CAST(grid.starts);
+    claimBlocks<<<blocks, threads>>>(cells, starts, keys, directory, directory.block_ids + bins, U1CAST(grid.owner));
+    const uint occupied = grid.block_ids[bins];
+    grid.slots.resize(size_t(occupied) * block_cells);
+    thrust::fill(grid.slots.begin(), grid.slots.end(), UINT_MAX);
+    directory.slots = U1CAST(grid.slots);
+    insertCells<<<blocks, threads>>>(cells, starts, keys, directory);
+    constexpr uint cells_per_block = threads / 32;
+    linkCells<<<(cells + cells_per_block - 1) / cells_per_block, threads>>>(cells, starts, keys, directory, U1CAST(grid.stencil));
+}
+
+struct DenseCells {
+    const uint* keys;
+    const uint* starts;
+    const uint* ends;
+
+    __device__ uint row(uint i) const { return countersD.worlds.CellBase(keys[i]); }
+
+    __device__ bool range(uint base, int3 center, uint s, uint& begin, uint& end) const {
+        int3 c = center + stencilOffset(s);
+        if (!inBounds(c))
+            return false;
+        uint key = base + calcGridHash(c);
+        begin = starts[key];
+        end = ends[key];
+        return true;
+    }
+};
+
+struct SparseCells {
+    const uint* owner;
+    const uint* starts;
+    const uint* stencil;
+
+    __device__ const uint* row(uint i) const { return stencil + size_t(owner[i]) * stencil_size; }
+
+    // A marker one cell outside a nonperiodic face can see only the edge cell along that axis.
+    // Its sort key is clamped, so that cell is at offset zero in the shared stencil.
+    __device__ static bool visible(int c, int offset, int lo, int hi) {
+        if (c < lo)
+            return c == lo - 1 && offset == 0;
+        if (c > hi)
+            return c == hi + 1 && offset == 0;
+        return true;
+    }
+
+    __device__ bool range(const uint* row, int3 center, uint s, uint& begin, uint& end) const {
+        uint cell = row[s];
+        if (cell == UINT_MAX)
+            return false;
+        if (!inBounds(center)) {
+            int3 d = stencilOffset(s);
+            if (!visible(center.x, d.x, paramsD.minBounds.x, paramsD.maxBounds.x) || !visible(center.y, d.y, paramsD.minBounds.y, paramsD.maxBounds.y) ||
+                !visible(center.z, d.z, paramsD.minBounds.z, paramsD.maxBounds.z))
+                return false;
+        }
+        begin = starts[cell];
+        end = starts[cell + 1];
+        return true;
+    }
+};
+
+// Count and fill with identical cell order and support test. Each marker is its own first neighbor.
+template <bool write, class Cells>
+__global__ void visitNeighbors(const Real4* positions, Cells cells, uint n, uint* counts, uint* neighbors) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    const Real3 a = mR3(positions[i]);
+    const Real radius = paramsD.h_multiplier * paramsD.h;
+    const int3 center = calcGridPos(a);
+    const auto row = cells.row(i);
+    uint cursor = 0;
+    if constexpr (write) {
+        cursor = counts[i];
+        neighbors[cursor] = i;
+    }
+    ++cursor;
+#pragma unroll 1
+    for (uint s = 0; s < stencil_size; ++s) {
+        uint begin, end;
+        if (!cells.range(row, center, s, begin, end))
+            continue;
+        for (uint j = begin; j < end; ++j) {
+            if (j == i)
+                continue;
+            Real3 d = Distance(a, mR3(positions[j]));
+            if (d.x * d.x + d.y * d.y + d.z * d.z < radius * radius) {
+                if constexpr (write)
+                    neighbors[cursor] = j;
+                ++cursor;
             }
         }
     }
-    numNeighborsPerPart[index] = j_num;
+    if constexpr (!write)
+        counts[i] = cursor;
 }
 
-__global__ void neighborSearchID(const Real4* sortedPosRad,
-                                 const uint* sorted_keys,
-                                 const uint* cellStart,
-                                 const uint* cellEnd,
-                                 const uint numActive,
-                                 const uint* numNeighborsPerPart,
-                                 uint* neighborList) {
-    uint index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= numActive) {
-        return;
-    }
-    Real3 posRadA = mR3(sortedPosRad[index]);
-    int3 gridPos = calcGridPos(posRadA);
-    const uint cell_base = countersD.worlds.CellBase(sorted_keys[index]);
-    // Same radius as in neighborSearchNum, which sized the list
-    Real SuppRadii = paramsD.h_multiplier * paramsD.h;
-    Real SqRadii = SuppRadii * SuppRadii;
-    uint j_num = 1;
-    neighborList[numNeighborsPerPart[index]] = index;
-
-    for (int z = -1; z <= 1; z++) {
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                int3 neighborPos = gridPos + mI3(x, y, z);
-                // Check if we need to skip this neighbor position (out of bounds for non-periodic dimensions)
-                if (neighborPos.x < paramsD.minBounds.x || neighborPos.x > paramsD.maxBounds.x || neighborPos.y < paramsD.minBounds.y || neighborPos.y > paramsD.maxBounds.y ||
-                    neighborPos.z < paramsD.minBounds.z || neighborPos.z > paramsD.maxBounds.z) {
-                    continue;
-                }
-                uint gridHash = cell_base + calcGridHash(neighborPos);
-                uint startIndex = cellStart[gridHash];
-                uint endIndex = cellEnd[gridHash];
-                for (uint j = startIndex; j < endIndex; j++) {
-                    if (j != index) {
-                        Real3 posRadB = mR3(sortedPosRad[j]);
-                        Real3 dist3 = Distance(posRadA, posRadB);
-                        Real dd = dist3.x * dist3.x + dist3.y * dist3.y + dist3.z * dist3.z;
-                        if (dd < SqRadii) {
-                            neighborList[numNeighborsPerPart[index] + j_num] = j;
-                            j_num++;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// =============================================================================
+}  // namespace
 
 SphCollisionSystem::SphCollisionSystem(FsiDataManager& data_mgr) : m_data_mgr(data_mgr), m_errflagD(nullptr), m_sphMarkersD(nullptr) {
     // Allocated once here rather than on every ArrangeData call: that runs every step, and a
@@ -333,6 +467,12 @@ void SphCollisionSystem::ArrangeData(std::shared_ptr<SphMarkerDataD> sphMarkersD
 
     m_sphMarkersD = sphMarkersD;  //// TODO RADU: why is this cached?!?!
 
+    if (m_data_mgr.countersH->numExtendedParticles > INT_MAX)
+        throw std::overflow_error("SPH marker count exceeds the neighbor offset range.");
+    const uint n = uint(m_data_mgr.countersH->numExtendedParticles);
+    if (n == 0)
+        return;
+
     // Create active list where all active particles are at the front of the array
     uint numThreads, numBlocks;
     const bool canonical = !m_data_mgr.terrain_order.empty();
@@ -342,39 +482,39 @@ void SphCollisionSystem::ArrangeData(std::shared_ptr<SphMarkerDataD> sphMarkersD
                                                    U1CAST(m_data_mgr.activeListD), (uint)m_data_mgr.countersH->numAllMarkers);
     }
 
-    // Reset cell size
+    auto& proximity = *m_data_mgr.markersProximity_D;
     const auto& worlds = m_data_mgr.countersH->worlds;
-    const size_t numCells = size_t(worlds.count) * worlds.cells_per_world;
-    m_data_mgr.markersProximity_D->cellStartD.resize(numCells);
-    m_data_mgr.markersProximity_D->cellEndD.resize(numCells);
+    const bool sparse = m_data_mgr.paramsH->neighbor_search_method == NeighborSearchMethod::SPARSE;
+    computeGridSize(n, 1024, numBlocks, numThreads);
+    auto sort_markers = [&](auto& keys) {
+        auto hashes = thrust::raw_pointer_cast(keys.data());
+        auto& indices = proximity.gridMarkerIndexD;
+        calcHashD<<<numBlocks, numThreads>>>(hashes, U1CAST(indices), U1CAST(m_data_mgr.activeListD), mR4CAST(m_sphMarkersD->posRadD), mR4CAST(m_sphMarkersD->rhoPresMuD),
+                                             thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()), n, m_errflagD);
+        gpuCheckErrorFlag(m_errflagD, "calcHashD");
+        if (canonical)
+            thrust::stable_sort_by_key(keys.begin(), keys.begin() + n, indices.begin());
+        else
+            thrust::sort_by_key(keys.begin(), keys.begin() + n, indices.begin());
+        if (sparse)
+            buildSparseGrid(proximity.sparse, hashes, n);
+    };
+    if (worlds.NeedsWideKeys())
+        sort_markers(proximity.wideMarkerHashD);
+    else
+        sort_markers(proximity.gridMarkerHashD);
 
-    // Calculate Hash
-    computeGridSize((uint)m_data_mgr.countersH->numExtendedParticles, 1024, numBlocks, numThreads);
-    calcHashD<<<numBlocks, numThreads>>>(U1CAST(m_data_mgr.markersProximity_D->gridMarkerHashD), U1CAST(m_data_mgr.markersProximity_D->gridMarkerIndexD),
-                                         U1CAST(m_data_mgr.activeListD), mR4CAST(m_sphMarkersD->posRadD), mR4CAST(m_sphMarkersD->rhoPresMuD),
-                                         thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()), (uint)m_data_mgr.countersH->numExtendedParticles, m_errflagD);
-    gpuCheckErrorFlag(m_errflagD, "calcHashD");
-
-    auto& cells = m_data_mgr.markersProximity_D->gridMarkerHashD;
-    auto& indices = m_data_mgr.markersProximity_D->gridMarkerIndexD;
-    uint n = uint(m_data_mgr.countersH->numExtendedParticles);
-    // Preserve source order among markers in the same cell.
-    if (canonical) {
-        thrust::stable_sort_by_key(cells.begin(), cells.begin() + n, indices.begin());
-    } else {
-        thrust::sort_by_key(cells.begin(), cells.begin() + n, indices.begin());
+    if (!sparse) {
+        const size_t numCells = worlds.count * worlds.cells_per_world;
+        proximity.cellStartD.resize(numCells);
+        proximity.cellEndD.resize(numCells);
+        thrust::fill(proximity.cellStartD.begin(), proximity.cellStartD.end(), 0u);
+        thrust::fill(proximity.cellEndD.begin(), proximity.cellEndD.end(), 0u);
+        computeGridSize(n, 256, numBlocks, numThreads);
+        uint smemSize = sizeof(uint) * (numThreads + 1);
+        findCellStartEndD<<<numBlocks, numThreads, smemSize>>>(U1CAST(proximity.cellStartD), U1CAST(proximity.cellEndD), U1CAST(proximity.gridMarkerHashD),
+                                                               U1CAST(proximity.gridMarkerIndexD), n);
     }
-
-    // Find the start index and the end index of the sorted array in each cell
-    thrust::fill(m_data_mgr.markersProximity_D->cellStartD.begin(), m_data_mgr.markersProximity_D->cellStartD.end(), 0);
-    thrust::fill(m_data_mgr.markersProximity_D->cellEndD.begin(), m_data_mgr.markersProximity_D->cellEndD.end(), 0);
-
-    // TODO - Check if 256 is optimal here
-    computeGridSize((uint)m_data_mgr.countersH->numExtendedParticles, 256, numBlocks, numThreads);
-    uint smemSize = sizeof(uint) * (numThreads + 1);
-    findCellStartEndD<<<numBlocks, numThreads, smemSize>>>(U1CAST(m_data_mgr.markersProximity_D->cellStartD), U1CAST(m_data_mgr.markersProximity_D->cellEndD),
-                                                           U1CAST(m_data_mgr.markersProximity_D->gridMarkerHashD), U1CAST(m_data_mgr.markersProximity_D->gridMarkerIndexD),
-                                                           (uint)m_data_mgr.countersH->numExtendedParticles);
 
     // Launch a kernel to find the location of original particles in the sorted arrays
     // This is faster than using thrust::sort_by_key()
@@ -399,35 +539,34 @@ struct AddNeighborCounts {
 };
 
 void SphCollisionSystem::NeighborSearch(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD) {
-    uint numActive = (uint)m_data_mgr.countersH->numExtendedParticles;
-    uint numBlocksShort, numThreadsShort;
-    computeGridSize(numActive, 1024, numBlocksShort, numThreadsShort);
-
-    // Only the compacted prefix participates in the scan. The first pass overwrites every count.
+    const uint n = uint(m_data_mgr.countersH->numExtendedParticles);
     auto counts = m_data_mgr.numNeighborsPerPart.begin();
-    thrust::fill(counts + numActive, counts + numActive + 1, 0);
+    thrust::fill(counts + n, counts + n + 1, 0u);
+    if (n == 0) {
+        m_data_mgr.neighborList.clear();
+        return;
+    }
 
-    // start neighbor search
-    // first pass
-    neighborSearchNum<<<numBlocksShort, numThreadsShort>>>(mR4CAST(sortedSphMarkersD->posRadD), U1CAST(m_data_mgr.markersProximity_D->gridMarkerHashD),
-                                                           U1CAST(m_data_mgr.markersProximity_D->cellStartD), U1CAST(m_data_mgr.markersProximity_D->cellEndD), numActive,
-                                                           U1CAST(m_data_mgr.numNeighborsPerPart));
-
-    // In-place exclusive scan for num of neighbors
-    if (m_data_mgr.countersH->worlds.count > 1)
-        thrust::exclusive_scan(counts, counts + numActive + 1, counts, 0u, AddNeighborCounts());
-    else
-        thrust::exclusive_scan(counts, counts + numActive + 1, counts);
-    const uint total = m_data_mgr.numNeighborsPerPart[numActive];
-    // Some force kernels use signed loop indices.
-    if (total > INT_MAX)
-        throw std::overflow_error("SPH neighbor list exceeds the offset range. Reduce the batch size.");
-    if (total > 0) {
+    auto search = [&](auto cells) {
+        uint blocks, threads;
+        computeGridSize(n, 256, blocks, threads);
+        auto positions = mR4CAST(sortedSphMarkersD->posRadD);
+        auto offsets = U1CAST(m_data_mgr.numNeighborsPerPart);
+        visitNeighbors<false><<<blocks, threads>>>(positions, cells, n, offsets, nullptr);
+        thrust::exclusive_scan(counts, counts + n + 1, counts, 0u, AddNeighborCounts());
+        const uint total = m_data_mgr.numNeighborsPerPart[n];
+        if (total > INT_MAX)
+            throw std::overflow_error("SPH neighbor list exceeds the offset range. Reduce the batch size.");
         m_data_mgr.neighborList.resize(total);
-        // The second pass overwrites every list entry, including self.
-        neighborSearchID<<<numBlocksShort, numThreadsShort>>>(mR4CAST(sortedSphMarkersD->posRadD), U1CAST(m_data_mgr.markersProximity_D->gridMarkerHashD),
-                                                              U1CAST(m_data_mgr.markersProximity_D->cellStartD), U1CAST(m_data_mgr.markersProximity_D->cellEndD), numActive,
-                                                              U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList));
+        visitNeighbors<true><<<blocks, threads>>>(positions, cells, n, offsets, U1CAST(m_data_mgr.neighborList));
+    };
+
+    auto& proximity = *m_data_mgr.markersProximity_D;
+    if (m_data_mgr.paramsH->neighbor_search_method == NeighborSearchMethod::SPARSE) {
+        auto& grid = proximity.sparse;
+        search(SparseCells{U1CAST(grid.owner), U1CAST(grid.starts), U1CAST(grid.stencil)});
+    } else {
+        search(DenseCells{U1CAST(proximity.gridMarkerHashD), U1CAST(proximity.cellStartD), U1CAST(proximity.cellEndD)});
     }
 }
 

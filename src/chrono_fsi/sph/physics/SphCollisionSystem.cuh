@@ -46,7 +46,7 @@ class SphCollisionSystem {
     void Initialize();
 
     /// Sort particles based on their bins (broad phase proximity search).
-    /// This function encapsulates calcHash, findCellStartEndD, and reorderDataD.
+    /// Build the selected spatial index over the sorted markers.
     void ArrangeData(std::shared_ptr<SphMarkerDataD> sphMarkersD, std::shared_ptr<SphMarkerDataD> sortedSphMarkersD);
 
     /// Construct neighbor lists (narrow phase proximity search).

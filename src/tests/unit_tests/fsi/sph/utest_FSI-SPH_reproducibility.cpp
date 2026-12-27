@@ -139,7 +139,7 @@ std::shared_ptr<ChMesh> CreateShell(ChSystem& sysMBS, double x, double width, do
 }
 #endif
 
-Result RunPlate() {
+Result RunPlate(bool dense = false) {
     ChSystemSMC sysMBS;
     sysMBS.SetGravitationalAcceleration(ChVector3d(0, 0, -9.81));
 
@@ -166,6 +166,8 @@ Result RunPlate() {
     sph_params.artificial_viscosity = 0.5;
     sph_params.use_variable_time_step = false;
     sph_params.num_proximity_search_steps = 1;
+    if (dense)
+        sph_params.neighbor_search_method = NeighborSearchMethod::DENSE;
     fsi.SetSPHParameters(sph_params);
 
     fsi.SetStepSizeCFD(dt_cfd);
@@ -308,8 +310,9 @@ int main(int argc, char* argv[]) {
     check(reference.flex_loaded, "cable and shell carry soil loads");
 #endif
     check(reference.repeated_loads, "solid-force reductions are bit-identical on a frozen state");
-    for (int run = 0; run < 2; run++) {
-        Result repeated = RunPlate();
+    // Repeat with the default sparse grid, then compare with direct dense indexing.
+    for (bool dense : {false, true}) {
+        Result repeated = RunPlate(dense);
         check(repeated.repeated_loads, "solid-force reductions are bit-identical on a frozen state");
         check(Identical(reference.loads, repeated.loads), "repeated CRM load histories are bit-identical");
         check(Identical(reference.state, repeated.state), "repeated CRM particle states are bit-identical");

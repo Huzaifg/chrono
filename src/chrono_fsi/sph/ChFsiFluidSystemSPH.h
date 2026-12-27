@@ -131,6 +131,22 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
         int num_proximity_search_steps;                ///< number of steps between updates to neighbor lists (default: 1)
         bool use_variable_time_step;                   ///< use variable time step (default: false)
 
+        /// Select the spatial index before calling SetSPHParameters and initializing the system.
+        /// Both methods use the same cell size, 3 x 3 x 3 traversal order and kernel support test.
+        /// The index is rebuilt with the neighbor list (see num_proximity_search_steps).
+        ///
+        /// SPARSE (default) packs occupied 4 x 4 x 4 blocks of search cells (256 bytes per block).
+        /// A hash table locates each block. Markers in a cell share its 27 neighbor cell indices.
+        /// Use this for separated terrain windows or large elevation changes. Empty space between
+        /// blocks costs no storage. Grids above UINT_MAX cells across all worlds use 64-bit keys.
+        ///
+        /// DENSE stores two 32-bit marker offsets per cell per world, including empty cells.
+        /// Direct indexing can be faster and use less memory for compact, well-filled domains.
+        /// Set neighbor_search_method = NeighborSearchMethod::DENSE to opt in. Dense grids are
+        /// limited to UINT_MAX cells across all worlds. Both methods limit the neighbor list to
+        /// INT_MAX entries. The solver never switches methods automatically.
+        NeighborSearchMethod neighbor_search_method;
+
         SPHParameters();
     };
 

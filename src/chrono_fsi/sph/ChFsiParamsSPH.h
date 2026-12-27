@@ -207,6 +207,7 @@ struct ChFsiParamsSPH {
 
     Real free_flow_duration;  ///< initial  duration for free flow CRM material (default: 0)
 
+    NeighborSearchMethod neighbor_search_method;
     int num_proximity_search_steps;  ///< Number of steps between updates to neighbor lists
     bool use_variable_time_step;     ///< use variable time step (default: false)
 };

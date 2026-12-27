@@ -189,8 +189,20 @@ struct ActiveDomain {
     Real3 e_max;    ///< max corner of extended active AABB
 };
 
+/// Reusable storage for occupied search cells and their block directory.
+struct SparseGridData {
+    thrust::device_vector<unsigned long long> tags;
+    thrust::device_vector<uint> block_ids;
+    thrust::device_vector<uint> slots;
+    thrust::device_vector<uint> starts;
+    thrust::device_vector<uint> owner;
+    thrust::device_vector<uint> stencil;
+};
+
 /// Neighbor search information on the device.
 struct ProximityDataD {
+    SparseGridData sparse;
+    thrust::device_vector<unsigned long long> wideMarkerHashD;
     thrust::device_vector<uint> gridMarkerHashD;      ///< gridMarkerHash=s(i,j,k)= k*n_x*n_y + j*n_x + i (numAllMarkers);
     thrust::device_vector<uint> gridMarkerIndexD;     ///< Marker's index, can be original or sorted (numAllMarkers);
     thrust::device_vector<uint> cellStartD;           ///< Index of the particle starts a cell in sorted list (m_numGridCells)
