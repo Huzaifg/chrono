@@ -407,7 +407,7 @@ class ChFsiTerrainWindow::Impl {
         pitch = cells * spacing;
         int max_tiles = n * n;
         if (positions) {
-            if (positions->empty() || cfg.ownership != Ownership::LAZY || span < n || span % 2 == 0 || int64_t(span) * span > INT_MAX || span > INT_MAX / cells - 2)
+            if (positions->empty() || cfg.ownership != Ownership::LAZY || span < n || span % 2 == 0 || span > INT_MAX / cells - 2)
                 throw std::invalid_argument("Shared CRM requires centers, lazy ownership and an odd search span covering every request.");
             layout.span = span;
             requests.reserve(positions->size());
@@ -888,13 +888,11 @@ class ChFsiTerrainWindow::Impl {
 
         Tile target = SharedOrigin(pending);
         auto desired = Union(pending);
-        layout.lookup.assign(size_t(layout.span) * layout.span, spatial->tiles + 1);
+        layout.slot_keys.resize(slots.size());
         std::vector<int> leaving;
         for (int i = 0; i < int(slots.size()); ++i) {
             auto it = desired.find(slots[i]);
-            Tile local = slots[i] - center;
-            int index = (local.y + layout.span / 2) * layout.span + local.x + layout.span / 2;
-            layout.lookup[index] = it == desired.end() ? i : spatial->tiles;
+            layout.slot_keys[i] = it == desired.end() ? i : spatial->tiles;
             if (it == desired.end())
                 leaving.push_back(i);
             else

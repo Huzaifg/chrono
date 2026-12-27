@@ -12,6 +12,12 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Resident tile lookup for CRM terrain · [PR #9](https://github.com/Huzaifg/chrono/pull/9)
+
+- Shared windows search a sorted list of resident tiles. The lookup uses no memory for gaps between vehicles.
+- Single windows compute tile ranks directly. Both paths preserve the existing particle order for a fixed domain.
+- With two VIPERs 20 km apart, peak host RAM fell from 3,054 to 342 MiB and sampled VRAM from 3,776 to 1,060 MiB.
+
 ### Sparse SPH neighbor search · [PR #8](https://github.com/Huzaifg/chrono/pull/8)
 
 - The default grid stores occupied 4 × 4 × 4 blocks of cells. Empty space between vehicles and across elevation changes adds no blocks.
