@@ -30,7 +30,7 @@ __global__ void InitializeSources(Source* sources, int live, int soil, const Til
     }
 }
 
-// Shared windows store only the resident (x, y) pairs, in the order produced by Union.
+// Shared slots follow Tile::operator< (x, then y). The slot index is also the canonical tile rank.
 struct ResidentTiles {
     const Tile* slots;
     int count;
@@ -174,7 +174,7 @@ __global__ void ClassifyUnion(const Real4* pos, int live, Tile center, int span,
 struct SharedLayout {
     int span;
     std::vector<int> slot_keys;  // outgoing slot or retained sentinel for each old tile
-    std::vector<int> source;   // old slot or bitwise complement of incoming index
+    std::vector<int> source;     // old slot or bitwise complement of incoming index
     std::vector<Tile> slots;
     std::vector<int> incoming;
 };
@@ -746,7 +746,7 @@ class SpatialTransfer {
     };
     std::vector<Incoming> incoming;
     thrust::device_vector<Source> sources;
-    thrust::device_vector<int> slot_map;
+    thrust::device_vector<int> slot_map;  // ownership keys, then height sources or single-window ring indices
     thrust::device_vector<Real> compact_levels;
     thrust::device_vector<int> keys, order, sorted, holes, offsets, scratch, absent;
     thrust::device_vector<unsigned int> dirty;
