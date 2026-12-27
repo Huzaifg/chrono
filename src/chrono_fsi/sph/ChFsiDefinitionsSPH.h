@@ -64,6 +64,9 @@ enum class ViscosityMethod { LAMINAR, ARTIFICIAL_UNILATERAL, ARTIFICIAL_BILATERA
 /// Boundary method type.
 enum class BoundaryMethod { ADAMI, HOLMES };
 
+/// Spatial index used to build SPH neighbor lists.
+enum class NeighborSearchMethod { SPARSE, DENSE };
+
 /// Rheology type.
 enum class Rheology { INERTIA_RHEOLOGY, NONLOCAL_FLUIDITY };
 

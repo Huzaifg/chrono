@@ -53,12 +53,12 @@ void Check(const std::string& name, bool cond) {
 
 // Run a pair of fluid particles, initially at rest and denser than the rest density so that they
 // repel, for a few steps, and return the speed at which they separate. With d0_multiplier = 1 the
-// kernel length h equals the spacing. The box is periodic on every axis and 21 spacings long, at least
+// kernel length h equals the spacing. The box is periodic on every axis and at least 21 spacings long, or
 // 7 support radii for every kernel, so the pair does not reach a periodic image of itself.
 //
 // The particles are set up identically, so any force they do not exert on each other is the same on
 // both, and their separation speed is exactly zero unless they interact.
-double RunRepellingPair(KernelType kernel_type, double distance, int num_steps) {
+double RunRepellingPair(KernelType kernel_type, double distance, int num_steps, double box_length = 21 * initial_spacing) {
     ChFsiFluidSystemSPH sysSPH;
     sysSPH.SetVerbose(false);
     sysSPH.SetGravitationalAcceleration(ChVector3d(0, 0, 0));
@@ -83,7 +83,7 @@ double RunRepellingPair(KernelType kernel_type, double distance, int num_steps) 
     sysSPH.SetSPHParameters(sph_params);
     sysSPH.SetStepSize(dt);
 
-    ChVector3d size = 21 * initial_spacing * ChVector3d(1, 1, 1);
+    ChVector3d size(box_length, box_length, box_length);
     ChVector3d center = size / 2;
     double density = 1.5 * fluid_props.density;
     sysSPH.AddSPHParticle(center - ChVector3d(distance / 2, 0, 0), density, 0.0, fluid_props.viscosity);
@@ -125,6 +125,9 @@ int main(int argc, char* argv[]) {
         Check(std::string("a pair within the support radius of the ") + k.name + " kernel repels", speed_within > 1e-5);
         Check(std::string("a pair beyond the support radius of the ") + k.name + " kernel does not interact", speed_beyond == 0);
     }
+
+    // A 64 m cube has 3200^3 cells. Both particles at its center require a 64-bit cell key.
+    Check("a pair across a block boundary in a large sparse grid repels", RunRepellingPair(KernelType::CUBIC_SPLINE, 1.7 * h, steps, 64) > 1e-5);
 
     if (num_failures == 0) {
         std::cout << "\nAll kernel support checks passed" << std::endl;

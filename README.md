@@ -12,10 +12,16 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Sparse SPH neighbor search · [PR #8](https://github.com/Huzaifg/chrono/pull/8)
+
+- The default grid stores occupied 4 × 4 × 4 blocks of cells. Empty space between vehicles and across elevation changes adds no blocks.
+- Large grids use 64-bit cell keys. Neighbor lists keep 32-bit offsets and the same traversal order as the dense grid.
+- For compact, densely filled domains, set `SPHParameters::neighbor_search_method` to `NeighborSearchMethod::DENSE` before initialization.
+
 ### Reproducible neighbor order for lazy CRM beds · [PR #7](https://github.com/Huzaifg/chrono/pull/7)
 
 - Lazy windows use each particle’s original tile and lattice site to break ties within a search cell.
-- The solver caches the order between tile exchanges. Ordinary beds keep their existing search path.
+- The solver caches the order between tile exchanges. Only lazy beds need this ordering map.
 - Matched CUDA tests reproduced fully resident vehicle loads and soil state bit for bit with the same lattice and search schedule.
 
 ### Shared CRM terrain for multiple vehicles · [PR #6](https://github.com/Huzaifg/chrono/pull/6)

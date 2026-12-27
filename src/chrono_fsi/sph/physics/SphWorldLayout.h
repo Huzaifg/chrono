@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "chrono/gpu/ChGpuPrimitives.h"
+#include "chrono_fsi/sph/ChFsiDefinitionsSPH.h"
 
 namespace chrono {
 namespace fsi {
@@ -123,7 +124,7 @@ struct SphWorldLayout {
     unsigned int soil_per_world;
     unsigned int walls_per_world;
     unsigned int bodies_per_world;
-    unsigned int cells_per_world;
+    unsigned long long cells_per_world;
     unsigned int total_soil;
     unsigned int total_walls;
     const SphWorldEnd* ends;  ///< null for single worlds and uniform rigid batches
@@ -135,6 +136,7 @@ struct SphWorldLayout {
                                  std::size_t walls,
                                  unsigned int bodies,
                                  int3 grid,
+                                 NeighborSearchMethod method,
                                  const SphWorldEnd* ends = nullptr,
                                  unsigned int first1D = UINT_MAX,
                                  unsigned int first2D = UINT_MAX) {
@@ -143,12 +145,14 @@ struct SphWorldLayout {
         if (soil > INT_MAX || walls > INT_MAX - soil)
             throw std::overflow_error("CRM batch exceeds the marker index range.");
 
-        // calcGridHash uses signed local cell arithmetic. The sorted key is unsigned, with UINT_MAX reserved.
-        if (grid.x <= 0 || grid.y <= 0 || grid.z <= 0 || grid.x > INT_MAX / grid.y / grid.z)
-            throw std::overflow_error("Invalid CRM world grid size.");
-        unsigned int cells = grid.x * grid.y * grid.z;
-        if (cells > UINT_MAX / count)
-            throw std::overflow_error("CRM batch exceeds the cell key range.");
+        if (grid.x <= 0 || grid.y <= 0 || grid.z <= 0)
+            throw std::overflow_error("Invalid SPH grid size.");
+        const auto xy = static_cast<unsigned long long>(grid.x) * grid.y;
+        if (xy > ULLONG_MAX / grid.z / count)
+            throw std::overflow_error("SPH grid exceeds the 64-bit cell key range.");
+        const auto cells = xy * grid.z;
+        if (method == NeighborSearchMethod::DENSE && cells > UINT_MAX / count)
+            throw std::overflow_error("Dense SPH grid exceeds the 32-bit cell key range. Use NeighborSearchMethod::SPARSE.");
         return {count,
                 static_cast<unsigned int>(soil / count),
                 static_cast<unsigned int>(walls / count),
@@ -161,11 +165,16 @@ struct SphWorldLayout {
                 first2D};
     }
 
+    bool NeedsWideKeys() const { return cells_per_world > UINT_MAX / count; }
+
     /// First rigid body whose active domain can affect a marker in this world.
     __host__ __device__ unsigned int FirstBody(unsigned int world) const { return ends && world ? ends[world - 1].bodies : world * bodies_per_world; }
 
     /// Local cell indices are wrapped before the world offset is applied.
-    __host__ __device__ unsigned int CellKey(unsigned int world, unsigned int local) const { return world * cells_per_world + local; }
+    template <class Key>
+    __host__ __device__ Key CellKey(unsigned int world, Key local) const {
+        return world * static_cast<Key>(cells_per_world) + local;
+    }
 
     /// Rigid markers map through body IDs. Flexible markers use their own group offsets.
     __host__ __device__ unsigned int WorldOf(unsigned int original, const unsigned int* rigid_body_ids) const {
@@ -200,7 +209,10 @@ struct SphWorldLayout {
     }
 
     /// Recover the world once per sorted particle, before traversing its neighboring cells.
-    __host__ __device__ unsigned int CellBase(unsigned int key) const { return count == 1 ? 0 : key - key % cells_per_world; }
+    template <class Key>
+    __host__ __device__ Key CellBase(Key key) const {
+        return count == 1 ? 0 : key - key % static_cast<Key>(cells_per_world);
+    }
 };
 
 }  // namespace sph

@@ -419,7 +419,10 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
         uint new_capacity = static_cast<uint>(std::min(countersH->numAllMarkers, target));
 
         // Reserve space in all arrays
-        markersProximity_D->gridMarkerHashD.reserve(new_capacity);
+        if (countersH->worlds.NeedsWideKeys())
+            markersProximity_D->wideMarkerHashD.reserve(new_capacity);
+        else
+            markersProximity_D->gridMarkerHashD.reserve(new_capacity);
         markersProximity_D->gridMarkerIndexD.reserve(new_capacity);
         sortedSphMarkers2_D->posRadD.reserve(new_capacity);
         sortedSphMarkers2_D->velMasD.reserve(new_capacity);
@@ -444,13 +447,16 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
 
     // Check if we should shrink based on counter and memory usage
     if (m_resize_counter >= SHRINK_INTERVAL) {
-        float usage_ratio = float(numExtended) / markersProximity_D->gridMarkerHashD.capacity();
+        float usage_ratio = float(numExtended) / markersProximity_D->gridMarkerIndexD.capacity();
         should_shrink = (usage_ratio < SHRINK_THRESHOLD);
         m_resize_counter = 0;
     }
 
     // Always resize to actual size needed
-    markersProximity_D->gridMarkerHashD.resize(numExtended);
+    if (countersH->worlds.NeedsWideKeys())
+        markersProximity_D->wideMarkerHashD.resize(numExtended);
+    else
+        markersProximity_D->gridMarkerHashD.resize(numExtended);
     markersProximity_D->gridMarkerIndexD.resize(numExtended);
     sortedSphMarkers2_D->posRadD.resize(numExtended);
     sortedSphMarkers2_D->velMasD.resize(numExtended);
@@ -475,6 +481,9 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
     // Only shrink periodically if needed
     if (should_shrink) {
         markersProximity_D->gridMarkerHashD.shrink_to_fit();
+        markersProximity_D->wideMarkerHashD.shrink_to_fit();
+        // The sparse index is rebuilt immediately after resizing.
+        markersProximity_D->sparse = SparseGridData{};
         markersProximity_D->gridMarkerIndexD.shrink_to_fit();
         sortedSphMarkers2_D->posRadD.shrink_to_fit();
         sortedSphMarkers2_D->velMasD.shrink_to_fit();
@@ -503,7 +512,7 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
         }
 
         // Update max particles to match new capacity
-        m_max_extended_particles = (uint)markersProximity_D->gridMarkerHashD.capacity();
+        m_max_extended_particles = (uint)markersProximity_D->gridMarkerIndexD.capacity();
     }
 }
 
@@ -566,7 +575,7 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
     }
     SetCounters(num_fsi_bodies, num_fsi_meshes1D, num_fsi_nodes1D, num_fsi_elements1D, num_fsi_meshes2D, num_fsi_nodes2D, num_fsi_elements2D);
     countersH->worlds =
-        SphWorldLayout::Create(num_worlds, countersH->numFluidMarkers, countersH->numBoundaryMarkers, num_fsi_bodies, paramsH->gridSize,
+        SphWorldLayout::Create(num_worlds, countersH->numFluidMarkers, countersH->numBoundaryMarkers, num_fsi_bodies, paramsH->gridSize, paramsH->neighbor_search_method,
                                world_ends_D.empty() ? nullptr : thrust::raw_pointer_cast(world_ends_D.data()), countersH->startMesh1DMarkers, countersH->startMesh2DMarkers);
     const auto& num_all_markers = countersH->numAllMarkers;
 
@@ -1062,6 +1071,9 @@ size_t FsiDataManager::GetCurrentGPUMemoryUsage() const {
     total_bytes += sortedSphMarkers2_D->tauXyXzYzD.capacity() * sizeof(Real3);
     total_bytes += sortedSphMarkers2_D->pcEvSvD.capacity() * sizeof(Real3);
     // Proximity data
+    const auto& sparse = markersProximity_D->sparse;
+    total_bytes += (sparse.tags.capacity() + markersProximity_D->wideMarkerHashD.capacity()) * sizeof(unsigned long long);
+    total_bytes += (sparse.block_ids.capacity() + sparse.slots.capacity() + sparse.starts.capacity() + sparse.owner.capacity() + sparse.stencil.capacity()) * sizeof(uint);
     total_bytes += markersProximity_D->gridMarkerHashD.capacity() * sizeof(uint);
     total_bytes += markersProximity_D->gridMarkerIndexD.capacity() * sizeof(uint);
     total_bytes += markersProximity_D->cellStartD.capacity() * sizeof(uint);

@@ -384,7 +384,8 @@ void ResizeBed(FsiDataManager& mgr, int live, int walls, int capacity, int max_w
     c.startBoundaryMarkers = live;
     c.startRigidMarkers = live + c.numBoundaryMarkers;
     c.startMesh1DMarkers = c.startMesh2DMarkers = c.numAllMarkers;
-    c.worlds = SphWorldLayout::Create(1, live, c.numBoundaryMarkers, c.numFsiBodies, mgr.paramsH->gridSize, nullptr, c.numAllMarkers, c.numAllMarkers);
+    c.worlds = SphWorldLayout::Create(1, live, c.numBoundaryMarkers, c.numFsiBodies, mgr.paramsH->gridSize, mgr.paramsH->neighbor_search_method, nullptr, c.numAllMarkers,
+                                      c.numAllMarkers);
     CopyParametersToDevice(mgr.paramsH, mgr.countersH);
 }
 

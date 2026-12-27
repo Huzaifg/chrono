@@ -18,6 +18,7 @@
 
 //// #define DEBUG_LOG
 
+#include <climits>
 #include <cmath>
 #include <algorithm>
 #include <sstream>
@@ -170,6 +171,7 @@ void ChFsiFluidSystemSPH::InitParams() {
     m_paramsH->use_default_limits = true;
     m_paramsH->use_init_pressure = false;
 
+    m_paramsH->neighbor_search_method = NeighborSearchMethod::SPARSE;
     m_paramsH->num_proximity_search_steps = 1;
     m_paramsH->use_variable_time_step = false;
 }
@@ -680,7 +682,8 @@ ChFsiFluidSystemSPH::SPHParameters::SPHParameters()
       free_surface_threshold(2.4),
       num_proximity_search_steps(1),
       eos_type(EosType::ISOTHERMAL),
-      use_variable_time_step(false) {}
+      use_variable_time_step(false),
+      neighbor_search_method(NeighborSearchMethod::SPARSE) {}
 
 void ChFsiFluidSystemSPH::SetSPHParameters(const SPHParameters& sph_params) {
     ChAssertAlways(!m_is_initialized);
@@ -718,6 +721,7 @@ void ChFsiFluidSystemSPH::SetSPHParameters(const SPHParameters& sph_params) {
 
     m_paramsH->free_surface_threshold = Real(sph_params.free_surface_threshold);
 
+    m_paramsH->neighbor_search_method = sph_params.neighbor_search_method;
     m_paramsH->num_proximity_search_steps = sph_params.num_proximity_search_steps;
 
     m_paramsH->use_variable_time_step = sph_params.use_variable_time_step;
@@ -1069,6 +1073,7 @@ void PrintParams(const ChFsiParamsSPH& params, const Counters& counters) {
     }
     cout << "  density_reinit_steps: " << params.density_reinit_steps << endl;
 
+    cout << "  Neighbor search grid: " << (params.neighbor_search_method == NeighborSearchMethod::SPARSE ? "sparse" : "dense") << endl;
     cout << "  Proximity search performed every " << params.num_proximity_search_steps << " steps" << endl;
     cout << "  use_variable_time_step: " << params.use_variable_time_step << endl;
     cout << "  dT: " << params.dT << endl;
@@ -1631,7 +1636,13 @@ void ChFsiFluidSystemSPH::DeriveDomainGridQuantities() {
     m_paramsH->delta_pressure = mR3(0);
     Real3 length = m_paramsH->boxDims;
     Real support_radius = m_paramsH->h_multiplier * m_paramsH->h;
-    int3 num_cells = mI3((int)floor(length.x / support_radius), (int)floor(length.y / support_radius), (int)floor(length.z / support_radius));
+    auto axis_cells = [support_radius](Real extent) {
+        double cells = std::floor(extent / support_radius);
+        if (!std::isfinite(cells) || cells < INT_MIN || cells > INT_MAX)
+            throw std::overflow_error("SPH grid axis exceeds the cell index range.");
+        return static_cast<int>(cells);
+    };
+    int3 num_cells = mI3(axis_cells(length.x), axis_cells(length.y), axis_cells(length.z));
     check_num_cells("x", length.x, num_cells.x, m_paramsH->x_periodic, support_radius);
     check_num_cells("y", length.y, num_cells.y, m_paramsH->y_periodic, support_radius);
     check_num_cells("z", length.z, num_cells.z, m_paramsH->z_periodic, support_radius);
