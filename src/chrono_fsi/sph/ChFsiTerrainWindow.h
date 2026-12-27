@@ -99,6 +99,8 @@ class CH_FSI_API ChFsiTerrainWindow {
     /// Follow a fixed number of centers on one lazy bed. Each requests a square of tiles_per_side by tiles_per_side.
     /// Overlapping requests share soil and bottom markers. Choose an odd domain_tiles wide enough
     /// to enclose all windows at their maximum separation, excluding guard tiles.
+    /// Lookups use the sorted resident tiles. Increasing domain_tiles adds no storage for gaps
+    /// between windows. All centers still share one solver origin and its coordinate precision.
     ChFsiTerrainWindow(ChFsiFluidSystemSPH& sph, const Config& config, const std::vector<ChVector3d>& centers, int domain_tiles);
     ~ChFsiTerrainWindow();
 

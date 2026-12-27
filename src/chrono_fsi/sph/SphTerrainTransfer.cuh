@@ -30,15 +30,41 @@ __global__ void InitializeSources(Source* sources, int live, int soil, const Til
     }
 }
 
-// Original sites are unique. A complete set maps directly to dense tile ranks.
-__global__ void DirectOrder(int n, const Source* sources, int soil, Tile center, int span, const int* lookup, uint* order, int* missing) {
+// Shared windows store only the resident (x, y) pairs, in the order produced by Union.
+struct ResidentTiles {
+    const Tile* slots;
+    int count;
+
+    __device__ int Find(int64_t x, int64_t y) const {
+        int lo = 0;
+        int hi = count;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            Tile t = slots[mid];
+            if (t.x == x && t.y == y)
+                return mid;
+            if (t.x < x || (t.x == x && t.y < y))
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return -1;
+    }
+};
+
+// A single window is a complete square, even when the physical slots wrap.
+__host__ __device__ int SquareRank(Tile tile, Tile center, int side) {
+    int64_t x = int64_t(tile.x) - center.x + side / 2;
+    int64_t y = int64_t(tile.y) - center.y + side / 2;
+    return x >= 0 && y >= 0 && x < side && y < side ? int(x * side + y) : -1;
+}
+
+__global__ void DirectOrder(int n, const Source* sources, int soil, Tile center, int side, ResidentTiles shared, uint* order, int* missing) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
     const auto& src = sources[i];
-    int64_t x = int64_t(src.tile.x) - center.x + span / 2;
-    int64_t y = int64_t(src.tile.y) - center.y + span / 2;
-    int tile = x >= 0 && y >= 0 && x < span && y < span ? lookup[y * span + x] : -1;
+    int tile = shared.slots ? shared.Find(src.tile.x, src.tile.y) : SquareRank(src.tile, center, side);
     if (tile < 0 || uint(src.ordinal) >= uint(soil)) {
         atomicExch(missing, 1);
         return;
@@ -128,7 +154,7 @@ __global__ void GatherLevels(int n, int columns, const int* source, const Real* 
 }
 
 // Old tile -> its outgoing slot, the retained sentinel, or an uncovered cell.
-__global__ void ClassifyUnion(const Real4* pos, int live, int span, Real pitch, const int* lookup, int* keys, int invalid) {
+__global__ void ClassifyUnion(const Real4* pos, int live, Tile center, int span, Real pitch, ResidentTiles resident, const int* slot_keys, int* keys, int invalid) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= live)
         return;
@@ -136,17 +162,18 @@ __global__ void ClassifyUnion(const Real4* pos, int live, int span, Real pitch, 
     double edge = 0.5 * span * pitch;
     int key = invalid;
     if (p.x >= -edge && p.x < edge && p.y >= -edge && p.y < edge && isfinite(p.z)) {
-        int x = int(floor(double(p.x) / pitch + 0.5)) + span / 2;
-        int y = int(floor(double(p.y) / pitch + 0.5)) + span / 2;
-        if (x >= 0 && x < span && y >= 0 && y < span)
-            key = lookup[y * span + x];
+        int x = int(floor(double(p.x) / pitch + 0.5));
+        int y = int(floor(double(p.y) / pitch + 0.5));
+        int slot = resident.Find(int64_t(center.x) + x, int64_t(center.y) + y);
+        if (slot >= 0)
+            key = slot_keys[slot];
     }
     keys[i] = key;
 }
 
 struct SharedLayout {
     int span;
-    std::vector<int> lookup;   // indexed relative to the previous local origin
+    std::vector<int> slot_keys;  // outgoing slot or retained sentinel for each old tile
     std::vector<int> source;   // old slot or bitwise complement of incoming index
     std::vector<Tile> slots;
     std::vector<int> incoming;
@@ -415,37 +442,28 @@ class SpatialTransfer {
 
     // Reuse transfer scratch only after the exchange has consumed the hole list.
     void UpdateOrder(FsiDataManager& mgr, const std::vector<Tile>& slots, SharedLayout& layout, Tile center) {
-        const int span = layout.span ? layout.span : grid.side;
         const int walls = int(slots.size()) * grid.wall;
         auto& ranks = mgr.terrain_order;
         ranks.resize(live + walls);
 
         // Shared slots are already in tile order. A single window stores tiles in a ring.
         const bool full_count = live == int(slots.size()) * grid.soil;
-        auto& ring = layout.source;
-        if (!layout.span)
+        ResidentTiles shared{nullptr, 0};
+        if (layout.span) {
+            shared = {Raw(locations), int(slots.size())};
+        } else {
+            auto& ring = layout.source;
             ring.resize(slots.size());
-        if (full_count)
-            layout.lookup.assign(size_t(span) * span, -1);
-        for (int i = 0; i < int(slots.size()); ++i) {
-            Tile local = slots[i] - center;
-            int x = local.x + span / 2;
-            int y = local.y + span / 2;
-            int rank = layout.span ? i : x * span + y;
-            if (full_count)
-                layout.lookup[y * span + x] = rank;
-            if (!layout.span)
-                ring[rank] = i;
+            for (int i = 0; i < int(slots.size()); ++i)
+                ring[SquareRank(slots[i], center, grid.side)] = i;
+            slot_map.assign(ring.begin(), ring.end());
         }
-        if (!layout.span)
-            level_source.assign(ring.begin(), ring.end());
-        FloorOrder<<<Blocks(walls), 256>>>(walls, grid.wall, layout.span ? nullptr : Raw(level_source), Raw(ranks), live);
+        FloorOrder<<<Blocks(walls), 256>>>(walls, grid.wall, layout.span ? nullptr : Raw(slot_map), Raw(ranks), live);
         Check(gpuGetLastError());
 
         if (full_count) {
-            lookup.assign(layout.lookup.begin(), layout.lookup.end());
             keys[0] = 0;
-            DirectOrder<<<Blocks(live), 256>>>(live, Raw(sources), grid.soil, center, span, Raw(lookup), Raw(ranks), Raw(keys));
+            DirectOrder<<<Blocks(live), 256>>>(live, Raw(sources), grid.soil, center, grid.side, shared, Raw(ranks), Raw(keys));
             Check(gpuGetLastError());
             if (!keys[0])
                 return;
@@ -465,8 +483,8 @@ class SpatialTransfer {
     }
 
     size_t Bytes() const {
-        return (lookup.capacity() + level_source.capacity()) * sizeof(int) + compact_levels.capacity() * sizeof(Real) +
-               sources.capacity() * sizeof(Source) + locations.capacity() * sizeof(Tile) + rigid.capacity() * sizeof(State) + datums.capacity() * sizeof(double) +
+        return slot_map.capacity() * sizeof(int) + compact_levels.capacity() * sizeof(Real) + sources.capacity() * sizeof(Source) + locations.capacity() * sizeof(Tile) +
+               rigid.capacity() * sizeof(State) + datums.capacity() * sizeof(double) +
                (keys.capacity() + order.capacity() + sorted.capacity() + holes.capacity() + offsets.capacity() + dirty.capacity() + scratch.capacity() + absent.capacity()) *
                    sizeof(int) +
                (upload.capacity + download.capacity) * sizeof(Parcel);
@@ -537,8 +555,9 @@ class SpatialTransfer {
         auto zero = thrust::make_counting_iterator(0);
         if (live) {
             if (layout) {
-                lookup.assign(layout->lookup.begin(), layout->lookup.end());
-                ClassifyUnion<<<Blocks(live), 256>>>(arrays.pos, live, layout->span, grid.dx * grid.cells, Raw(lookup), Raw(keys), tiles + 1);
+                ResidentTiles resident{Raw(locations), int(slots.size())};
+                slot_map.assign(layout->slot_keys.begin(), layout->slot_keys.end());
+                ClassifyUnion<<<Blocks(live), 256>>>(arrays.pos, live, center, layout->span, grid.dx * grid.cells, resident, Raw(slot_map), Raw(keys), tiles + 1);
             } else {
                 Classify<<<Blocks(live), 256>>>(arrays.pos, live, grid.side, grid.dx * grid.cells, center_slot, target - center, Raw(keys));
             }
@@ -607,10 +626,10 @@ class SpatialTransfer {
         std::vector<Tile> ring_slots;
         const auto& destinations = layout ? layout->incoming : outgoing;
         if (layout) {
-            level_source.assign(layout->source.begin(), layout->source.end());
+            slot_map.assign(layout->source.begin(), layout->source.end());
             int count = int(layout->slots.size()) * grid.columns;
             compact_levels.resize(count);
-            GatherLevels<<<Blocks(count), 256>>>(count, grid.columns, Raw(level_source), heights, levels, Raw(compact_levels));
+            GatherLevels<<<Blocks(count), 256>>>(count, grid.columns, Raw(slot_map), heights, levels, Raw(compact_levels));
             Check(gpuGetLastError());
             Check(gpuMemcpyAsync(heights, Raw(compact_levels), count * sizeof(Real), gpuMemcpyDeviceToDevice, 0));
         } else {
@@ -727,7 +746,7 @@ class SpatialTransfer {
     };
     std::vector<Incoming> incoming;
     thrust::device_vector<Source> sources;
-    thrust::device_vector<int> lookup, level_source;
+    thrust::device_vector<int> slot_map;
     thrust::device_vector<Real> compact_levels;
     thrust::device_vector<int> keys, order, sorted, holes, offsets, scratch, absent;
     thrust::device_vector<unsigned int> dirty;

@@ -192,7 +192,7 @@ std::vector<ChVector3d> TestStreamingPatch(const ChVector3d& origin, bool disk_o
 }
 
 // A disturbed tile under both requests must survive separation, disk eviction and reunion exactly once.
-auto TestSharedWindows(bool move) {
+auto TestSharedWindows(bool move, int span) {
     ChSystemSMC sys;
     ChFsiFluidSystemSPH sph;
     ChFsiSystemSPH fsi(&sys, &sph);
@@ -229,7 +229,7 @@ auto TestSharedWindows(bool move) {
     config.max_height = 0.02;
     config.height = [](double x, double y) { return x < -0.2 && y > 0 ? 0.015625 : 0.; };
     std::vector<ChVector3d> centers(2, VNULL);
-    ChFsiTerrainWindow window(sph, config, centers, 15);
+    ChFsiTerrainWindow window(sph, config, centers, span);
     fsi.Initialize();
     for (int i = 0; i < 3; ++i)
         fsi.DoStepDynamics(0.0001);
@@ -290,8 +290,11 @@ auto TestSharedWindows(bool move) {
 
 int main(int argc, char* argv[]) {
     // The next step must match an uninterrupted bed after a round trip without integration.
-    auto reference = TestSharedWindows(false);
-    Check("canonical ordering after reunion", TestSharedWindows(true) == reference);
+    // The larger domain would require more than INT_MAX entries in a dense tile map.
+    for (int span : {15, 50001}) {
+        auto reference = TestSharedWindows(false, span);
+        Check("canonical ordering after reunion", TestSharedWindows(true, span) == reference);
+    }
     auto near_vel = TestStreamingPatch(VNULL, false);
     auto far_vel = TestStreamingPatch(ChVector3d(40000, -40000, 0), true);
     Check("translation preserves the resumed soil velocity field", near_vel == far_vel);
