@@ -96,8 +96,10 @@ void TestDistantParticles() {
     const double end = start + 0.00005;
     Check("sub-millimeter motion across distant coordinate frames", pos.size() == 2 && std::abs(pos[0].x() + end) < 1e-7 && std::abs(pos[1].x() - end) < 1e-7);
     const ChVector3d box(1e-5, 1, 1);
-    Check("distant box distinguishes the two positions",
-          soil.FindParticlesInBox(ChFramed(ChVector3d(start, 0, 0), QUNIT), box).empty() && soil.FindParticlesInBox(ChFramed(ChVector3d(end, 0, 0), QUNIT), box).size() == 1);
+    const auto selected = soil.FindParticlesInBox(ChFramed(ChVector3d(end, 0, 0), QUNIT), box);
+    Check("distant box distinguishes the two positions", selected.size() == 1 && soil.FindParticlesInBox(ChFramed(ChVector3d(start, 0, 0), QUNIT), box).empty());
+    const auto points = soil.GetPositions(selected);
+    Check("selected marker has world coordinates", points.size() == 1 && pos.size() == 2 && points.front().x == Real(pos[1].x()));
 }
 
 using Ownership = ChFsiTerrainWindow::Ownership;

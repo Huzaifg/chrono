@@ -428,6 +428,10 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
         else
             markersProximity_D->gridMarkerHashD.reserve(new_capacity);
         markersProximity_D->gridMarkerIndexD.reserve(new_capacity);
+        if (sphMarkers_D->Tiles()) {
+            sortedSphMarkers1_D->tiles.reserve(new_capacity);
+            sortedSphMarkers2_D->tiles.reserve(new_capacity);
+        }
         sortedSphMarkers2_D->posRadD.reserve(new_capacity);
         sortedSphMarkers2_D->velMasD.reserve(new_capacity);
         sortedSphMarkers2_D->rhoPresMuD.reserve(new_capacity);
@@ -493,6 +497,10 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
         // The sparse index is rebuilt immediately after resizing.
         markersProximity_D->sparse = SparseGridData{};
         markersProximity_D->gridMarkerIndexD.shrink_to_fit();
+        if (sphMarkers_D->Tiles()) {
+            sortedSphMarkers1_D->tiles.shrink_to_fit();
+            sortedSphMarkers2_D->tiles.shrink_to_fit();
+        }
         sortedSphMarkers2_D->posRadD.shrink_to_fit();
         sortedSphMarkers2_D->velMasD.shrink_to_fit();
         sortedSphMarkers2_D->rhoPresMuD.shrink_to_fit();
@@ -825,11 +833,6 @@ void FsiDataManager::UpdateActiveDomains() {
 
 //--------------------------------------------------------------------------------------------------------------------------------
 
-struct extract_functor {
-    extract_functor() {}
-    __device__ Real3 operator()(const Real4& x) const { return mR3(x); }
-};
-
 struct extract_scale_functor {
     extract_scale_functor(Real a) : m_a(a) {}
     __device__ Real3 operator()(const Real4& x) const { return m_a * mR3(x); }
@@ -892,13 +895,37 @@ const thrust::device_vector<Real4>& FsiDataManager::WorldPositions() {
     return world_pos;
 }
 
+// Project only the requested markers, even for sparse selections on a large bed.
+struct MarkerPosition {
+    const Real4* positions;
+    const SphTile* tiles;
+
+    __device__ Real3 operator()(int i) const {
+        const auto p = positions[i];
+        return mR3(tiles ? TilePosition()(p, tiles[i]) : p);
+    }
+};
+
+template <class Iterator>
+static std::vector<Real3> CopyPositions(const thrust::device_vector<Real4>& positions, const SphTile* tiles, Iterator first, size_t count) {
+    thrust::device_vector<Real3> selected(count);
+    MarkerPosition project{thrust::raw_pointer_cast(positions.data()), tiles};
+    thrust::transform(thrust::device, first, first + count, selected.begin(), project);
+    std::vector<Real3> result(count);
+    thrust::copy(selected.begin(), selected.end(), result.begin());
+    return result;
+}
+
 std::vector<Real3> FsiDataManager::GetPositions(MarkerGroup group) {
-    return CopyRange(sphMarkers_D->Tiles() ? WorldPositions() : sphMarkers_D->posRadD, GetMarkerRange(group));
+    const auto range = GetMarkerRange(group);
+    auto first = thrust::counting_iterator<int>(int(range.first));
+    return CopyPositions(sphMarkers_D->posRadD, sphMarkers_D->Tiles(), first, range.second - range.first);
 }
 
 std::vector<ChVector3d> FsiDataManager::GetTilePositions(MarkerGroup group) {
     const auto range = GetMarkerRange(group);
-    const auto offsets = CopyRange(sphMarkers_D->posRadD, range);
+    const auto& pos = sphMarkers_D->posRadD;
+    thrust::host_vector<Real4> offsets(pos.begin() + range.first, pos.begin() + range.second);
     const auto& src = sphMarkers_D->tiles;
     thrust::host_vector<SphTile> tiles(src.begin() + range.first, src.begin() + range.second);
     std::vector<ChVector3d> result;
@@ -1001,18 +1028,11 @@ std::vector<int> FsiDataManager::GetFreeSurfaceFlags(MarkerGroup group) {
 //--------------------------------------------------------------------------------------------------------------------------------
 
 std::vector<Real3> FsiDataManager::GetPositions(const std::vector<int>& indices) {
+    const auto& pos = sphMarkers_D->posRadD;
+    if (std::any_of(indices.begin(), indices.end(), [&](int i) { return size_t(i) >= pos.size(); }))
+        throw std::out_of_range("Invalid SPH marker index.");
     thrust::device_vector<int> indices_D(indices.begin(), indices.end());
-
-    // Gather the specified positions and drop the radius
-    const auto& allpos4_D = sphMarkers_D->Tiles() ? WorldPositions() : sphMarkers_D->posRadD;
-    thrust::device_vector<Real4> pos4_D(indices.size());
-    thrust::gather(thrust::device, indices_D.begin(), indices_D.end(), allpos4_D.begin(), pos4_D.begin());
-    thrust::device_vector<Real3> pos_D(indices.size());
-    thrust::transform(pos4_D.begin(), pos4_D.end(), pos_D.begin(), extract_functor());
-
-    std::vector<Real3> pos_H(pos_D.size());
-    thrust::copy(pos_D.begin(), pos_D.end(), pos_H.begin());
-    return pos_H;
+    return CopyPositions(pos, sphMarkers_D->Tiles(), indices_D.begin(), indices.size());
 }
 
 std::vector<Real3> FsiDataManager::GetVelocities(const std::vector<int>& indices) {
