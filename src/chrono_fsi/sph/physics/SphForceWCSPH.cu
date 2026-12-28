@@ -17,6 +17,8 @@
 #include <thrust/sort.h>
 #include <thrust/fill.h>
 
+#include <limits>
+
 #include "chrono/utils/ChConstants.h"
 #include "chrono_fsi/sph/physics/SphForceWCSPH.cuh"
 #include "chrono_fsi/sph/physics/SphGeneral.cuh"
@@ -1053,6 +1055,17 @@ __device__ inline Real CrmArtificialViscosity(Real rho_a, Real rho_b) {
     return -paramsD.artificial_viscosity * paramsD.h * paramsD.Cs * 2. / (rho_a + rho_b);
 }
 
+// The zero-tension clamp can leave a small stress trace. Its sign must not switch on the neighbor's pressure term.
+__device__ inline Real CrmPressureForTension(Real3 tau, Real4 state) {
+    const Real pressure = -0.333333333f * (tau.x + tau.y + tau.z);
+    if (pressure < 0 && state.y == 0 && IsSphParticle(state.w) && paramsD.rheology_model_crm == RheologyCRM::MU_OF_I) {
+        const Real scale = fabs(tau.x) + fabs(tau.y) + fabs(tau.z);
+        if (-pressure <= 4 * std::numeric_limits<Real>::epsilon() * scale)
+            return 0;
+    }
+    return pressure;
+}
+
 template <bool FuseXsph>
 __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
                                       const Real W_AB,
@@ -1060,6 +1073,7 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
                                       const Real3 dist3,
                                       const Real d,
                                       const Real equal_density_nu,
+                                      const Real Pa,
                                       const Real3 velMasA,
                                       const Real3 velMasB,
                                       const Real4 rhoPresMuA,
@@ -1143,10 +1157,7 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
     derivVz += derivM1 * gradW.z;
     // }
 
-    // Artificial pressure to handle tensile instability issue.
-    // A complete artificial stress should be implemented in the future.
-    // if (paramsD.Coh_coeff > 1e-5) {
-    Real Pa = -0.333333333f * (tauXxYyZz_A.x + tauXxYyZz_A.y + tauXxYyZz_A.z);
+    // Artificial pressure for tensile instability.
     if (Pa < 0) {
         Real Pb = -0.333333333f * (tauXxYyZz_B.x + tauXxYyZz_B.y + tauXxYyZz_B.z);
         Real epsi = 0.9;
@@ -1248,6 +1259,7 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
     Real max_vel_diff = 0;
     Real3 delta_v = mR3(0);
     const Real radius = paramsD.h_multiplier * paramsD.h;
+    const Real pressure = CrmPressureForTension(TauXxYyZzA, rhoPresMuA);
     const Real equal_density_nu = FuseXsph ? CrmArtificialViscosity(rhoPresMuA.x, rhoPresMuA.x) : Real(0);
 
     // Get the interaction from neighbor particles
@@ -1278,8 +1290,8 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
 
         // Calculate dv/dt
         // Note: The SPH discretization chosen for gradW does not support the use of consistent discretization
-        derivVelRho += CrmCalcDvDt_D<FuseXsph>(w_ini_inv, w_AB, gradW, dist3, d, equal_density_nu, velMasA, velMasB, rhoPresMuA, rhoPresMuB, TauXxYyZzA, TauXyXzYzA, TauXxYyZzB,
-                                               TauXyXzYzB, &max_vel_diff);
+        derivVelRho += CrmCalcDvDt_D<FuseXsph>(w_ini_inv, w_AB, gradW, dist3, d, equal_density_nu, pressure, velMasA, velMasB, rhoPresMuA, rhoPresMuB, TauXxYyZzA, TauXyXzYzA,
+                                               TauXxYyZzB, TauXyXzYzB, &max_vel_diff);
 
         if (is_fluid_particle) {
             Real3 vBA = velMasB - velMasA;

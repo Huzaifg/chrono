@@ -45,7 +45,9 @@
 //
 // =============================================================================
 
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -124,7 +126,38 @@ bool RunBed(RheologyCRM rheology, std::string& what, bool depth_pressure = false
     return false;
 }
 
+// Each pair has zero normal stress along its separation. Only the tensile correction can move it.
+void CheckZeroPressureTrace() {
+    ChSystemSMC system;
+    system.SetGravitationalAcceleration(VNULL);
+    ChFsiFluidSystemSPH soil;
+    ChFsiSystemSPH fsi(&system, &soil);
+    soil.SetCrmSPH(ChFsiFluidSystemSPH::SoilProperties{});
+    soil.SetGravitationalAcceleration(VNULL);
+    ChFsiFluidSystemSPH::SPHParameters params;
+    params.initial_spacing = initial_spacing;
+    params.integration_scheme = IntegrationScheme::EULER;
+    soil.SetSPHParameters(params);
+    for (int i = 0; i < 2; ++i) {
+        const double y = i * 5 * initial_spacing;
+        const double trace = i == 0 ? std::numeric_limits<Real>::epsilon() : 0.5;
+        soil.AddSPHParticle({0, y, 0}, VNULL, {0, 1, -1 + trace});
+        soil.AddSPHParticle({initial_spacing, y, 0}, VNULL, {0, -3, 0});
+    }
+    soil.SetComputationalDomain(ChAABB(ChVector3d(-1), ChVector3d(1)), BC_NONE);
+    fsi.SetStepSizeCFD(dt);
+    fsi.SetStepsizeMBD(dt);
+    fsi.Initialize();
+    fsi.DoStepDynamics(dt);
+    const auto v = soil.GetParticleVelocities();
+    if (v.size() != 4 || v[0].x() != 0 || !std::isfinite(v[2].x()) || v[2].x() == 0) {
+        std::cout << "FAIL: tensile correction at zero pressure" << std::endl;
+        num_failures++;
+    }
+}
+
 int main(int argc, char* argv[]) {
+    CheckZeroPressureTrace();
     // ------------------------------------------------------------------------
     // 1. mu(I): the non-finite consolidation state is not part of this model's
     //    update, so the run must not be aborted by it.
