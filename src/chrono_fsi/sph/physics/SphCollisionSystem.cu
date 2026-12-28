@@ -56,7 +56,9 @@ __global__ void fillActiveListD(const uint* __restrict__ prefixSum, const int32_
 
 // Sort by world and cell, preserving the original order within canonical cells.
 template <class Key>
-__global__ void calcHashD(Key* gridMarkerHashD,
+__global__ void calcHashD(SphGridOrigin origin,
+                          const SphTile* tiles,
+                          Key* gridMarkerHashD,
                           uint* gridMarkerIndexD,
                           const uint* activeListD,
                           const Real4* posRad,
@@ -70,7 +72,7 @@ __global__ void calcHashD(Key* gridMarkerHashD,
         return;
 
     uint index = activeListD[globalIndex];
-    Real3 p = mR3(posRad[index]);
+    Real3 p = SolverPosition(mR3(posRad[index]), tiles, index, origin);
 
     if (!IsFinite(p)) {
         printf("[calcHashD] index %d position is NaN\n", index);
@@ -85,7 +87,7 @@ __global__ void calcHashD(Key* gridMarkerHashD,
     }
 
     const auto& worlds = countersD.worlds;
-    Key hash = calcGridHash<Key>(calcGridPos(p));
+    Key hash = calcGridHash<Key>(SolverCell(mR3(posRad[index]), tiles, index, origin));
     if (hash >= worlds.cells_per_world) {
         printf("[calcHashD] index %u (%f %f %f) produced an invalid cell key\n", index, p.x, p.y, p.z);
         *error_flag = true;
@@ -148,7 +150,9 @@ __global__ void OriginalToSortedD(uint* mapOriginalToSorted, uint* gridMarkerInd
     mapOriginalToSorted[index] = id;
 }
 
-__global__ void reorderDataD(const uint* __restrict__ gridMarkerIndexD,
+__global__ void reorderDataD(SphTile* sortedTiles,
+                             const SphTile* tiles,
+                             const uint* __restrict__ gridMarkerIndexD,
                              Real4* __restrict__ sortedPosRadD,
                              Real3* __restrict__ sortedVelMasD,
                              Real4* __restrict__ sortedRhoPreMuD,
@@ -181,6 +185,8 @@ __global__ void reorderDataD(const uint* __restrict__ gridMarkerIndexD,
     }
 
     // Write to sorted arrays at index 'tid'
+    if (tiles)
+        sortedTiles[tid] = tiles[originalIndex];
     sortedPosRadD[tid] = posRadVal;
     sortedVelMasD[tid] = velMasVal;
     sortedRhoPreMuD[tid] = rhoPreMuVal;
@@ -411,13 +417,13 @@ struct SparseCells {
 
 // Count and fill with identical cell order and support test. Each marker is its own first neighbor.
 template <bool write, class Cells>
-__global__ void visitNeighbors(const Real4* positions, Cells cells, uint n, uint* counts, uint* neighbors) {
+__global__ void visitNeighbors(SphGridOrigin origin, const SphTile* tiles, const Real4* positions, Cells cells, uint n, uint* counts, uint* neighbors) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
     const Real3 a = mR3(positions[i]);
     const Real radius = paramsD.h_multiplier * paramsD.h;
-    const int3 center = calcGridPos(a);
+    const int3 center = SolverCell(a, tiles, i, origin);
     const auto row = cells.row(i);
     uint cursor = 0;
     if constexpr (write) {
@@ -433,7 +439,7 @@ __global__ void visitNeighbors(const Real4* positions, Cells cells, uint n, uint
         for (uint j = begin; j < end; ++j) {
             if (j == i)
                 continue;
-            Real3 d = Distance(a, mR3(positions[j]));
+            Real3 d = SolverDistance(a, mR3(positions[j]), tiles, i, j);
             if (d.x * d.x + d.y * d.y + d.z * d.z < radius * radius) {
                 if constexpr (write)
                     neighbors[cursor] = j;
@@ -489,8 +495,9 @@ void SphCollisionSystem::ArrangeData(std::shared_ptr<SphMarkerDataD> sphMarkersD
     auto sort_markers = [&](auto& keys) {
         auto hashes = thrust::raw_pointer_cast(keys.data());
         auto& indices = proximity.gridMarkerIndexD;
-        calcHashD<<<numBlocks, numThreads>>>(hashes, U1CAST(indices), U1CAST(m_data_mgr.activeListD), mR4CAST(m_sphMarkersD->posRadD), mR4CAST(m_sphMarkersD->rhoPresMuD),
-                                             thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()), n, m_errflagD);
+        calcHashD<<<numBlocks, numThreads>>>(m_data_mgr.GridOrigin(), m_sphMarkersD->Tiles(), hashes, U1CAST(indices), U1CAST(m_data_mgr.activeListD),
+                                             mR4CAST(m_sphMarkersD->posRadD), mR4CAST(m_sphMarkersD->rhoPresMuD), thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()), n,
+                                             m_errflagD);
         gpuCheckErrorFlag(m_errflagD, "calcHashD");
         if (canonical)
             thrust::stable_sort_by_key(keys.begin(), keys.begin() + n, indices.begin());
@@ -524,11 +531,12 @@ void SphCollisionSystem::ArrangeData(std::shared_ptr<SphMarkerDataD> sphMarkersD
 
     // Reorder the arrays according to the sorted index of all particles
     computeGridSize((uint)m_data_mgr.countersH->numExtendedParticles, 1024, numBlocks, numThreads);
-    reorderDataD<<<numBlocks, numThreads>>>(
-        U1CAST(m_data_mgr.markersProximity_D->gridMarkerIndexD), mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
-        mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD), INT_32CAST(m_data_mgr.activityIdentifierSortedD),
-        mR4CAST(m_sphMarkersD->posRadD), mR3CAST(m_sphMarkersD->velMasD), mR4CAST(m_sphMarkersD->rhoPresMuD), mR3CAST(m_sphMarkersD->tauXxYyZzD),
-        mR3CAST(m_sphMarkersD->tauXyXzYzD), mR3CAST(m_sphMarkersD->pcEvSvD), INT_32CAST(m_data_mgr.activityIdentifierOriginalD), (uint)m_data_mgr.countersH->numExtendedParticles);
+    reorderDataD<<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), m_sphMarkersD->Tiles(), U1CAST(m_data_mgr.markersProximity_D->gridMarkerIndexD),
+                                            mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
+                                            mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD),
+                                            INT_32CAST(m_data_mgr.activityIdentifierSortedD), mR4CAST(m_sphMarkersD->posRadD), mR3CAST(m_sphMarkersD->velMasD),
+                                            mR4CAST(m_sphMarkersD->rhoPresMuD), mR3CAST(m_sphMarkersD->tauXxYyZzD), mR3CAST(m_sphMarkersD->tauXyXzYzD),
+                                            mR3CAST(m_sphMarkersD->pcEvSvD), INT_32CAST(m_data_mgr.activityIdentifierOriginalD), (uint)m_data_mgr.countersH->numExtendedParticles);
     gpuCheckError();
 }
 
@@ -552,13 +560,13 @@ void SphCollisionSystem::NeighborSearch(std::shared_ptr<SphMarkerDataD> sortedSp
         computeGridSize(n, 256, blocks, threads);
         auto positions = mR4CAST(sortedSphMarkersD->posRadD);
         auto offsets = U1CAST(m_data_mgr.numNeighborsPerPart);
-        visitNeighbors<false><<<blocks, threads>>>(positions, cells, n, offsets, nullptr);
+        visitNeighbors<false><<<blocks, threads>>>(m_data_mgr.GridOrigin(), sortedSphMarkersD->Tiles(), positions, cells, n, offsets, nullptr);
         thrust::exclusive_scan(counts, counts + n + 1, counts, 0u, AddNeighborCounts());
         const uint total = m_data_mgr.numNeighborsPerPart[n];
         if (total > INT_MAX)
             throw std::overflow_error("SPH neighbor list exceeds the offset range. Reduce the batch size.");
         m_data_mgr.neighborList.resize(total);
-        visitNeighbors<true><<<blocks, threads>>>(positions, cells, n, offsets, U1CAST(m_data_mgr.neighborList));
+        visitNeighbors<true><<<blocks, threads>>>(m_data_mgr.GridOrigin(), sortedSphMarkersD->Tiles(), positions, cells, n, offsets, U1CAST(m_data_mgr.neighborList));
     };
 
     auto& proximity = *m_data_mgr.markersProximity_D;

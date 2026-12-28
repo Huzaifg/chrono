@@ -601,7 +601,8 @@ void SphForceWCSPH::ForceSPH(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD, 
 // DensityReinitialization
 // -----------------------------------------------------------------------------
 
-__global__ void calcRho_kernel(Real4* sortedPosRad,
+__global__ void calcRho_kernel(const SphTile* tiles,
+                               Real4* sortedPosRad,
                                Real4* sortedRhoPreMu,
                                Real4* sortedRhoPreMu_old,
                                const uint* numNeighborsPerPart,
@@ -635,7 +636,7 @@ __global__ void calcRho_kernel(Real4* sortedPosRad,
             continue;
         }
         Real3 posRadB = mR3(sortedPosRad[j]);
-        Real3 dist3 = Distance(posRadA, posRadB);
+        Real3 dist3 = SolverDistance(posRadA, posRadB, tiles, index, j);
         Real dd = dist3.x * dist3.x + dist3.y * dist3.y + dist3.z * dist3.z;
         if (dd > SqRadii)
             continue;
@@ -661,7 +662,7 @@ void SphForceWCSPH::DensityReinitialization(std::shared_ptr<SphMarkerDataD> sort
     // Re-Initialize the density after several time steps if needed
     thrust::device_vector<Real4> rhoPresMuD_old = sortedSphMarkersD->rhoPresMuD;
     printf("Re-initializing density after %d steps.\n", m_data_mgr.paramsH->density_reinit_steps);
-    calcRho_kernel<<<numBlocks, numThreads>>>(mR4CAST(sortedSphMarkersD->posRadD), mR4CAST(sortedSphMarkersD->rhoPresMuD), mR4CAST(rhoPresMuD_old),
+    calcRho_kernel<<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR4CAST(sortedSphMarkersD->posRadD), mR4CAST(sortedSphMarkersD->rhoPresMuD), mR4CAST(rhoPresMuD_old),
                                               U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive, density_initialization);
 }
 
@@ -675,7 +676,8 @@ void SphForceWCSPH::DensityReinitialization(std::shared_ptr<SphMarkerDataD> sort
 // See https://www.sciencedirect.com/science/article/pii/S0266352X19300941 (for stress extrapolation)
 // and https://www.sciencedirect.com/science/article/pii/S002199911200229X?ref=cra_js_challenge&fr=RR-1 (for velocity
 // extrapolation)
-__global__ void CrmAdamiBC_D(const uint* numNeighborsPerPart,
+__global__ void CrmAdamiBC_D(const SphTile* tiles,
+                             const uint* numNeighborsPerPart,
                              const uint* neighborList,
                              const Real4* sortedPosRadD,
                              const uint numActive,
@@ -715,7 +717,7 @@ __global__ void CrmAdamiBC_D(const uint* numNeighborsPerPart,
         }
 
         Real3 posRadB = mR3(sortedPosRadD[j]);
-        Real3 rij = Distance(posRadA, posRadB);
+        Real3 rij = SolverDistance(posRadA, posRadB, tiles, index, j);
         Real d = length(rij);
         Real W3 = W3h(paramsD.kernel_type, d, paramsD.ooh);
         sum_w += W3;
@@ -796,7 +798,8 @@ __global__ void CfdAdamiBC_D(const uint* numNeighborsPerPart,
     }
 }
 
-__global__ void calcKernelSupport_D(const Real4* sortedPosRad,
+__global__ void calcKernelSupport_D(const SphTile* tiles,
+                                    const Real4* sortedPosRad,
                                     const Real4* sortedRhoPreMu,
                                     Real2* sortedKernelSupport,
                                     const uint* numNeighborsPerPart,
@@ -819,7 +822,7 @@ __global__ void calcKernelSupport_D(const Real4* sortedPosRad,
     for (int i = NLStart; i < NLEnd; i++) {
         uint j = neighborList[i];
         Real3 posRadB = mR3(sortedPosRad[j]);
-        Real3 rij = Distance(posRadA, posRadB);
+        Real3 rij = SolverDistance(posRadA, posRadB, tiles, index, j);
         Real d = length(rij);
         Real W3 = W3h(paramsD.kernel_type, d, paramsD.ooh);
         sum_W_all += W3;
@@ -838,7 +841,8 @@ __global__ void calcKernelSupport_D(const Real4* sortedPosRad,
 // See https://www.sciencedirect.com/science/article/pii/S0266352X19300941 (for stress extrapolation)
 // and https://onlinelibrary-wiley-com.ezproxy.library.wisc.edu/doi/pdfdirect/10.1002/nag.898 (for velocity
 // extrapolation)
-__global__ void CrmHolmesBC_D(const uint* numNeighborsPerPart,
+__global__ void CrmHolmesBC_D(const SphTile* tiles,
+                              const uint* numNeighborsPerPart,
                               const uint* neighborList,
                               const Real4* sortedPosRadD,
                               const Real2* sortedKernelSupport,
@@ -888,7 +892,7 @@ __global__ void CrmHolmesBC_D(const uint* numNeighborsPerPart,
         }
 
         Real3 posRadB = mR3(sortedPosRadD[j]);
-        Real3 rij = Distance(posRadA, posRadB);
+        Real3 rij = SolverDistance(posRadA, posRadB, tiles, index, j);
         Real d = length(rij);
         Real W3 = W3h(paramsD.kernel_type, d, paramsD.ooh);
         sum_w += W3;
@@ -1008,18 +1012,19 @@ void SphForceWCSPH::CrmApplyBC(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD
     gpuResetErrorFlag(m_errflagD);
 
     if (m_data_mgr.paramsH->boundary_method == BoundaryMethod::ADAMI) {
-        CrmAdamiBC_D<<<numBlocks, numThreads>>>(U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), mR4CAST(sortedSphMarkersD->posRadD), numActive,
-                                                mR3CAST(m_data_mgr.bceAcc), mR4CAST(sortedSphMarkersD->rhoPresMuD), mR3CAST(sortedSphMarkersD->velMasD),
-                                                mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), m_errflagD);
+        CrmAdamiBC_D<<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList),
+                                                mR4CAST(sortedSphMarkersD->posRadD), numActive, mR3CAST(m_data_mgr.bceAcc), mR4CAST(sortedSphMarkersD->rhoPresMuD),
+                                                mR3CAST(sortedSphMarkersD->velMasD), mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), m_errflagD);
     } else {
         thrust::device_vector<Real2> sortedKernelSupport(numActive);
         // Calculate the kernel support of each particle
-        calcKernelSupport_D<<<numBlocks, numThreads>>>(mR4CAST(sortedSphMarkersD->posRadD), mR4CAST(sortedSphMarkersD->rhoPresMuD), mR2CAST(sortedKernelSupport),
-                                                       U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive);
+        calcKernelSupport_D<<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR4CAST(sortedSphMarkersD->posRadD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
+                                                       mR2CAST(sortedKernelSupport), U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive);
         // https://onlinelibrary-wiley-com.ezproxy.library.wisc.edu/doi/pdfdirect/10.1002/nag.898
-        CrmHolmesBC_D<<<numBlocks, numThreads>>>(U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), mR4CAST(sortedSphMarkersD->posRadD),
-                                                 mR2CAST(sortedKernelSupport), numActive, mR3CAST(m_data_mgr.bceAcc), mR4CAST(sortedSphMarkersD->rhoPresMuD),
-                                                 mR3CAST(sortedSphMarkersD->velMasD), mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), m_errflagD);
+        CrmHolmesBC_D<<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList),
+                                                 mR4CAST(sortedSphMarkersD->posRadD), mR2CAST(sortedKernelSupport), numActive, mR3CAST(m_data_mgr.bceAcc),
+                                                 mR4CAST(sortedSphMarkersD->rhoPresMuD), mR3CAST(sortedSphMarkersD->velMasD), mR3CAST(sortedSphMarkersD->tauXxYyZzD),
+                                                 mR3CAST(sortedSphMarkersD->tauXyXzYzD), m_errflagD);
     }
 
     if (m_check_errors)
@@ -1035,8 +1040,8 @@ void SphForceWCSPH::CfdApplyBC(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD
     } else {
         thrust::device_vector<Real2> sortedKernelSupport(m_data_mgr.countersH->numAllMarkers);
         // Calculate the kernel support of each particle
-        calcKernelSupport_D<<<numBlocks, numThreads>>>(mR4CAST(sortedSphMarkersD->posRadD), mR4CAST(sortedSphMarkersD->rhoPresMuD), mR2CAST(sortedKernelSupport),
-                                                       U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive);
+        calcKernelSupport_D<<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR4CAST(sortedSphMarkersD->posRadD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
+                                                       mR2CAST(sortedKernelSupport), U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive);
         // https://onlinelibrary-wiley-com.ezproxy.library.wisc.edu/doi/pdfdirect/10.1002/nag.898
         CfdHolmesBC_D<<<numBlocks, numThreads>>>(U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), mR4CAST(sortedSphMarkersD->posRadD),
                                                  mR2CAST(sortedKernelSupport), numActive, mR3CAST(m_data_mgr.bceAcc), mR4CAST(sortedSphMarkersD->rhoPresMuD),
@@ -1190,7 +1195,8 @@ __device__ inline Real4 CrmCalcDvDt_D(const Real W_ini_inv,
 }
 
 template <bool FuseXsph>
-__global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
+__global__ void CrmCalcRHS_D(const SphTile* __restrict__ tiles,
+                             const Real4* __restrict__ sortedPosRad,
                              const Real3* __restrict__ sortedVelMas,
                              const Real4* __restrict__ sortedRhoPreMu,
                              const Real3* __restrict__ sortedTauXxYyZz,
@@ -1273,7 +1279,7 @@ __global__ void CrmCalcRHS_D(const Real4* __restrict__ sortedPosRad,
             continue;  // No BCE-BCE interaction
 
         Real3 posRadB = mR3(sortedPosRad[j]);
-        Real3 dist3 = Distance(posRadA, posRadB);
+        Real3 dist3 = SolverDistance(posRadA, posRadB, tiles, index, j);
         Real d = length(dist3);
         Real3 velMasB = sortedVelMas[j];
         Real3 TauXxYyZzB = sortedTauXxYyZz[j];
@@ -1410,13 +1416,12 @@ void SphForceWCSPH::CrmCalcRHS(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD
     gpuResetErrorFlag(m_errflagD);
 
     computeGridSize(numActive, FuseXsph ? 128 : 256, numBlocks, numThreads);
-    CrmCalcRHS_D<FuseXsph><<<numBlocks, numThreads>>>(mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
-                                                      mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), U1CAST(m_data_mgr.numNeighborsPerPart),
-                                                      U1CAST(m_data_mgr.neighborList), numActive, mR4CAST(m_data_mgr.derivVelRhoD), mR3CAST(m_data_mgr.derivTauXxYyZzD),
-                                                      mR3CAST(m_data_mgr.derivTauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD), U1CAST(m_data_mgr.freeSurfaceIdD),
-                                                      R1CAST(m_data_mgr.posDivergenceD), R1CAST(m_data_mgr.courantViscousTimeStepD), R1CAST(m_data_mgr.accelerationTimeStepD),
-                                                      m_data_mgr.active_radius > 0 ? INT_32CAST(m_data_mgr.activityIdentifierSortedD) : nullptr,
-                                                      FuseXsph ? mR3CAST(m_data_mgr.vel_XSPH_D) : nullptr, m_errflagD);
+    CrmCalcRHS_D<FuseXsph><<<numBlocks, numThreads>>>(
+        sortedSphMarkersD->Tiles(), mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
+        mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive,
+        mR4CAST(m_data_mgr.derivVelRhoD), mR3CAST(m_data_mgr.derivTauXxYyZzD), mR3CAST(m_data_mgr.derivTauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD),
+        U1CAST(m_data_mgr.freeSurfaceIdD), R1CAST(m_data_mgr.posDivergenceD), R1CAST(m_data_mgr.courantViscousTimeStepD), R1CAST(m_data_mgr.accelerationTimeStepD),
+        m_data_mgr.active_radius > 0 ? INT_32CAST(m_data_mgr.activityIdentifierSortedD) : nullptr, FuseXsph ? mR3CAST(m_data_mgr.vel_XSPH_D) : nullptr, m_errflagD);
 
     if (m_check_errors)
         gpuCheckErrorFlag(m_errflagD, "CrmCalcRHS_D");
@@ -1667,7 +1672,8 @@ void SphForceWCSPH::CfdCalcRHS(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD
 // -----------------------------------------------------------------------------
 
 template <ShiftingMethod SHIFT>
-__device__ void ShiftingAccumulateNeighborContrib(uint index,
+__device__ void ShiftingAccumulateNeighborContrib(const SphTile* tiles,
+                                                  uint index,
                                                   const Real3& posA,
                                                   const Real4& rhoPreMuA,
                                                   const Real3& velMasA,
@@ -1694,7 +1700,7 @@ __device__ void ShiftingAccumulateNeighborContrib(uint index,
 
         // Distance check
         Real3 posB = mR3(sortedPosRad[j]);
-        Real3 dist3 = Distance(posA, posB);
+        Real3 dist3 = SolverDistance(posA, posB, tiles, index, j);
         Real dd = dot(dist3, dist3);
         if (dd > SqRadii) {
             continue;
@@ -1730,7 +1736,8 @@ __device__ void ShiftingAccumulateNeighborContrib(uint index,
 }
 
 template <ShiftingMethod SHIFT>
-__global__ void Calc_Shifting_D(Real3* vel_XSPH_Sorted_D,
+__global__ void Calc_Shifting_D(const SphTile* tiles,
+                                Real3* vel_XSPH_Sorted_D,
                                 Real4* sortedPosRad,
                                 Real3* sortedVelMas,
                                 Real4* sortedRhoPreMu,
@@ -1766,7 +1773,7 @@ __global__ void Calc_Shifting_D(Real3* vel_XSPH_Sorted_D,
     }
 
     // Accumulate neighbor contribution
-    ShiftingAccumulateNeighborContrib<SHIFT>(index, posA, rhoPreMuA, velMasA, sortedPosRad, sortedVelMas, sortedRhoPreMu, neighborList, NLStart, NLEnd, consider_bce, deltaV,
+    ShiftingAccumulateNeighborContrib<SHIFT>(tiles, index, posA, rhoPreMuA, velMasA, sortedPosRad, sortedVelMas, sortedRhoPreMu, neighborList, NLStart, NLEnd, consider_bce, deltaV,
                                              inner_sum);
 
     // Post-process depending on SHIFT
@@ -1859,34 +1866,34 @@ void SphForceWCSPH::CalculateShifting(std::shared_ptr<SphMarkerDataD> sortedSphM
 
     switch (m_data_mgr.paramsH->shifting_method) {
         case ShiftingMethod::XSPH:
-            Calc_Shifting_D<ShiftingMethod::XSPH><<<numBlocks, numThreads>>>(mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
+            Calc_Shifting_D<ShiftingMethod::XSPH><<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
                                                                              mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
                                                                              U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive,
                                                                              R1CAST(m_data_mgr.posDivergenceD), m_errflagD);
             break;
         case ShiftingMethod::PPST:
-            Calc_Shifting_D<ShiftingMethod::PPST><<<numBlocks, numThreads>>>(mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
+            Calc_Shifting_D<ShiftingMethod::PPST><<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
                                                                              mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
                                                                              U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive,
                                                                              R1CAST(m_data_mgr.posDivergenceD), m_errflagD);
             break;
         case ShiftingMethod::PPST_XSPH:
-            Calc_Shifting_D<ShiftingMethod::PPST_XSPH><<<numBlocks, numThreads>>>(mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
+            Calc_Shifting_D<ShiftingMethod::PPST_XSPH><<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
                                                                                   mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
                                                                                   U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive,
                                                                                   R1CAST(m_data_mgr.posDivergenceD), m_errflagD);
             break;
         case ShiftingMethod::DIFFUSION:
-            Calc_Shifting_D<ShiftingMethod::DIFFUSION><<<numBlocks, numThreads>>>(mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
+            Calc_Shifting_D<ShiftingMethod::DIFFUSION><<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD),
                                                                                   mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD),
                                                                                   U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive,
                                                                                   R1CAST(m_data_mgr.posDivergenceD), m_errflagD);
             break;
         case ShiftingMethod::DIFFUSION_XSPH:
-            Calc_Shifting_D<ShiftingMethod::DIFFUSION_XSPH>
-                <<<numBlocks, numThreads>>>(mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD),
-                                            mR4CAST(sortedSphMarkersD->rhoPresMuD), U1CAST(m_data_mgr.numNeighborsPerPart), U1CAST(m_data_mgr.neighborList), numActive,
-                                            R1CAST(m_data_mgr.posDivergenceD), m_errflagD);
+            Calc_Shifting_D<ShiftingMethod::DIFFUSION_XSPH><<<numBlocks, numThreads>>>(sortedSphMarkersD->Tiles(), mR3CAST(m_data_mgr.vel_XSPH_D),
+                                                                                       mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD),
+                                                                                       mR4CAST(sortedSphMarkersD->rhoPresMuD), U1CAST(m_data_mgr.numNeighborsPerPart),
+                                                                                       U1CAST(m_data_mgr.neighborList), numActive, R1CAST(m_data_mgr.posDivergenceD), m_errflagD);
             break;
     }
 

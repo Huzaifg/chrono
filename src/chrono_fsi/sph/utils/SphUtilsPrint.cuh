@@ -66,7 +66,8 @@ void saveParticleDataCRM(const std::string& dir,
                          const thrust::host_vector<int4>& referenceArray,
                          const thrust::host_vector<int4>& referenceArrayFEA,
                          const ChVector3d& origin = VNULL,
-                         bool streaming = false);
+                         bool streaming = false,
+                         const thrust::device_vector<SphTile>& tiles = {});
 
 /// Save current FSI solid data.
 /// Append states and fluid forces at current time for all solids in the FSI problem.
@@ -94,12 +95,17 @@ void writeParticleFileCSV(const std::string& filename,
                           thrust::device_vector<Real3>& velMasD,
                           thrust::device_vector<Real4>& rhoPresMuD,
                           thrust::host_vector<int4>& referenceArray,
-                          const ChVector3d& origin = VNULL);
+                          const ChVector3d& origin = VNULL,
+                          const thrust::device_vector<SphTile>& tiles = {});
 
 /// Save current particle data to a JSON file for use with Splashsurf.
 /// Write particle positions.
 void writeParticleFileJSON(const std::string& filename, FsiDataManager& data_mgr);
-void writeParticleFileJSON(const std::string& filename, thrust::device_vector<Real4>& posRadD, thrust::host_vector<int4>& referenceArray, const ChVector3d& origin = VNULL);
+void writeParticleFileJSON(const std::string& filename,
+                           thrust::device_vector<Real4>& posRadD,
+                           thrust::host_vector<int4>& referenceArray,
+                           const ChVector3d& origin = VNULL,
+                           const thrust::device_vector<SphTile>& tiles = {});
 
 /// @} fsisph_utils
 

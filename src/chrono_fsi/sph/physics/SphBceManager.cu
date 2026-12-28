@@ -378,7 +378,9 @@ std::vector<Real3> SphBceManager::GetSolidMarkerAccelerations() {
 // CalcFeaMesh2DForces
 // -----------------------------------------------------------------------------
 
-__global__ void CalcRigidForces_D(Real3* __restrict__ block_forces,
+__global__ void CalcRigidForces_D(const SphTile* tiles,
+                                  const SphBodyPoint* bodies,
+                                  Real3* __restrict__ block_forces,
                                   Real3* __restrict__ block_torques,
                                   const uint* __restrict__ rigidBodyBlockValidThreads,
                                   const uint* __restrict__ rigidBodyAccumulatedPaddedThreads,
@@ -417,7 +419,8 @@ __global__ void CalcRigidForces_D(Real3* __restrict__ block_forces,
         else
             Force = mR3(derivatives[sorted_index]) * markerMass;
 
-        Real3 dist3 = mR3(positions[sorted_index]) - body_pos[body_ID];
+        const Real3 pos = mR3(positions[sorted_index]);
+        Real3 dist3 = tiles ? tiles[sorted_index].Difference(pos, bodies[body_ID].tile, bodies[body_ID].offset) : pos - body_pos[body_ID];
         Torque = cross(dist3, Force);
     }
 
@@ -534,9 +537,10 @@ void SphBceManager::CalcRigidBodyForces() {
     size_t sharedMemSize = 2 * m_rigid_block_size * sizeof(Real3);
 
     CalcRigidForces_D<<<m_rigid_grid_size, m_rigid_block_size, sharedMemSize>>>(
-        mR3CAST(m_rigid_block_forces), mR3CAST(m_rigid_block_torques), U1CAST(m_rigid_valid_threads), U1CAST(m_rigid_accumulated_threads), mR4CAST(m_data_mgr.derivVelRhoD),
-        mR4CAST(m_data_mgr.sortedSphMarkers2_D->posRadD), U1CAST(m_data_mgr.rigid_BCEsolids_D), mR3CAST(m_data_mgr.fsiBodyState_D->pos),
-        U1CAST(m_data_mgr.markersProximity_D->mapOriginalToSorted), m_data_mgr.paramsH->markerMass, (uint)m_data_mgr.countersH->startRigidMarkers);
+        m_data_mgr.sortedSphMarkers2_D->Tiles(), m_data_mgr.fsiBodyState_D->Points(), mR3CAST(m_rigid_block_forces), mR3CAST(m_rigid_block_torques), U1CAST(m_rigid_valid_threads),
+        U1CAST(m_rigid_accumulated_threads), mR4CAST(m_data_mgr.derivVelRhoD), mR4CAST(m_data_mgr.sortedSphMarkers2_D->posRadD), U1CAST(m_data_mgr.rigid_BCEsolids_D),
+        mR3CAST(m_data_mgr.fsiBodyState_D->pos), U1CAST(m_data_mgr.markersProximity_D->mapOriginalToSorted), m_data_mgr.paramsH->markerMass,
+        (uint)m_data_mgr.countersH->startRigidMarkers);
 
     const uint sum_block_size = 128;
     size_t sum_shared_size = 2 * sum_block_size * sizeof(Real3);
@@ -581,21 +585,23 @@ void SphBceManager::CalcFeaMesh2DForces() {
 // UpdateBodyMarkerStateInitial
 // -----------------------------------------------------------------------------
 
-__global__ void UpdateBodyMarkerState_D(Real4* positions,            // global marker positions (sorted)
-                                        Real3* velocities,           // global marker velocities (sorted)
-                                        const Real3* BCE_pos_local,  // BCE body-local coordinates
-                                        const uint* body_IDs,        // rigid body ID for each BCE marker
-                                        const Real3* body_pos,       // body positions (relative to global frame)
-                                        const Real4* body_rot,       // body orientation (relative to global frame)
-                                        const Real3* body_linvel,    // body lin. vels. (relative to global frame)
-                                        const Real3* body_angvel,    // body ang. vels. (relative to global frame)
+__global__ void UpdateBodyMarkerState_D(SphTile* tiles,
+                                        const SphBodyPoint* bodies,
+                                        Real4* positions,
+                                        Real3* velocities,
+                                        const Real3* BCE_pos_local,
+                                        const uint* body_IDs,
+                                        const Real3* body_pos,
+                                        const Real4* body_rot,
+                                        const Real3* body_linvel,
+                                        const Real3* body_angvel,
                                         const uint* mapOriginalToSorted) {
     uint index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= countersD.numRigidMarkers)
         return;
 
     uint marker_index = index + countersD.startRigidMarkers;
-    uint sorted_index = mapOriginalToSorted[marker_index];
+    uint dest = mapOriginalToSorted ? mapOriginalToSorted[marker_index] : marker_index;
 
     int body_ID = body_IDs[index];
     Real3 local = BCE_pos_local[index];
@@ -604,43 +610,20 @@ __global__ void UpdateBodyMarkerState_D(Real4* positions,            // global m
     RotationMatrixFromQuaternion(u, v, w, body_rot[body_ID]);
 
     // BCE marker position
-    Real h = positions[sorted_index].w;
-    Real3 pos = body_pos[body_ID] + mR3(dot(u, local), dot(v, local), dot(w, local));
-    positions[sorted_index] = mR4(pos, h);
+    Real h = positions[dest].w;
+    const Real3 arm = mR3(dot(u, local), dot(v, local), dot(w, local));
+    Real3 pos = (tiles ? bodies[body_ID].offset : body_pos[body_ID]) + arm;
+    if (tiles) {
+        auto tile = bodies[body_ID].tile;
+        if (!tile.Normalize(pos))
+            pos.x = Real(NAN);
+        tiles[dest] = tile;
+    }
+    positions[dest] = mR4(pos, h);
 
     // BCE marker velocity
     Real3 omega_cross = cross(body_angvel[body_ID], local);
-    velocities[sorted_index] = body_linvel[body_ID] + mR3(dot(u, omega_cross), dot(v, omega_cross), dot(w, omega_cross));
-}
-
-__global__ void UpdateBodyMarkerStateUnsorted_D(Real4* positions,            // global marker positions (original)
-                                                Real3* velocities,           // global marker velocities (original)
-                                                const Real3* BCE_pos_local,  // BCE body-local coordinates
-                                                const uint* body_IDs,        // rigid body ID for each BCE marker
-                                                const Real3* body_pos,       // body positions (relative to global frame)
-                                                const Real4* body_rot,       // body orientation (relative to global frame)
-                                                const Real3* body_linvel,    // body lin. vels. (relative to global frame)
-                                                const Real3* body_angvel) {  // body ang. vels. (relative to global frame)
-    uint index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= countersD.numRigidMarkers)
-        return;
-
-    uint marker_index = index + countersD.startRigidMarkers;
-
-    int body_ID = body_IDs[index];
-    Real3 local = BCE_pos_local[index];
-
-    Real3 u, v, w;
-    RotationMatrixFromQuaternion(u, v, w, body_rot[body_ID]);
-
-    // BCE marker position
-    Real h = positions[marker_index].w;
-    Real3 pos = body_pos[body_ID] + mR3(dot(u, local), dot(v, local), dot(w, local));
-    positions[marker_index] = mR4(pos, h);
-
-    // BCE marker velocity
-    Real3 omega_cross = cross(body_angvel[body_ID], local);
-    velocities[marker_index] = body_linvel[body_ID] + mR3(dot(u, omega_cross), dot(v, omega_cross), dot(w, omega_cross));
+    velocities[dest] = body_linvel[body_ID] + mR3(dot(u, omega_cross), dot(v, omega_cross), dot(w, omega_cross));
 }
 
 void SphBceManager::UpdateBodyMarkerState() {
@@ -653,9 +636,9 @@ void SphBceManager::UpdateBodyMarkerState() {
     uint nBlocks, nThreads;
     computeGridSize((uint)m_data_mgr.countersH->numRigidMarkers, 256, nBlocks, nThreads);
 
-    UpdateBodyMarkerState_D<<<nBlocks, nThreads>>>(mR4CAST(m_data_mgr.sortedSphMarkers2_D->posRadD), mR3CAST(m_data_mgr.sortedSphMarkers2_D->velMasD),
-                                                   mR3CAST(m_data_mgr.rigid_BCEcoords_D), U1CAST(m_data_mgr.rigid_BCEsolids_D), mR3CAST(m_data_mgr.fsiBodyState_D->pos),
-                                                   mR4CAST(m_data_mgr.fsiBodyState_D->rot), mR3CAST(m_data_mgr.fsiBodyState_D->lin_vel),
+    UpdateBodyMarkerState_D<<<nBlocks, nThreads>>>(m_data_mgr.sortedSphMarkers2_D->Tiles(), m_data_mgr.fsiBodyState_D->Points(), mR4CAST(m_data_mgr.sortedSphMarkers2_D->posRadD),
+                                                   mR3CAST(m_data_mgr.sortedSphMarkers2_D->velMasD), mR3CAST(m_data_mgr.rigid_BCEcoords_D), U1CAST(m_data_mgr.rigid_BCEsolids_D),
+                                                   mR3CAST(m_data_mgr.fsiBodyState_D->pos), mR4CAST(m_data_mgr.fsiBodyState_D->rot), mR3CAST(m_data_mgr.fsiBodyState_D->lin_vel),
                                                    mR3CAST(m_data_mgr.fsiBodyState_D->ang_vel), U1CAST(m_data_mgr.markersProximity_D->mapOriginalToSorted));
 
     if (m_check_errors) {
@@ -670,9 +653,10 @@ void SphBceManager::UpdateBodyMarkerStateInitial() {
     uint nBlocks, nThreads;
     computeGridSize((uint)m_data_mgr.countersH->numRigidMarkers, 256, nBlocks, nThreads);
 
-    UpdateBodyMarkerStateUnsorted_D<<<nBlocks, nThreads>>>(
-        mR4CAST(m_data_mgr.sphMarkers_D->posRadD), mR3CAST(m_data_mgr.sphMarkers_D->velMasD), mR3CAST(m_data_mgr.rigid_BCEcoords_D), U1CAST(m_data_mgr.rigid_BCEsolids_D),
-        mR3CAST(m_data_mgr.fsiBodyState_D->pos), mR4CAST(m_data_mgr.fsiBodyState_D->rot), mR3CAST(m_data_mgr.fsiBodyState_D->lin_vel), mR3CAST(m_data_mgr.fsiBodyState_D->ang_vel));
+    UpdateBodyMarkerState_D<<<nBlocks, nThreads>>>(m_data_mgr.sphMarkers_D->Tiles(), m_data_mgr.fsiBodyState_D->Points(), mR4CAST(m_data_mgr.sphMarkers_D->posRadD),
+                                                   mR3CAST(m_data_mgr.sphMarkers_D->velMasD), mR3CAST(m_data_mgr.rigid_BCEcoords_D), U1CAST(m_data_mgr.rigid_BCEsolids_D),
+                                                   mR3CAST(m_data_mgr.fsiBodyState_D->pos), mR4CAST(m_data_mgr.fsiBodyState_D->rot), mR3CAST(m_data_mgr.fsiBodyState_D->lin_vel),
+                                                   mR3CAST(m_data_mgr.fsiBodyState_D->ang_vel), nullptr);
 
     if (m_check_errors) {
         gpuCheckError();

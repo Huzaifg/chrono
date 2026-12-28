@@ -40,6 +40,7 @@
 #include "chrono/utils/ChUtils.h"
 
 #include "chrono_fsi/sph/physics/SphDataManager.cuh"
+#include "chrono_fsi/sph/physics/SphGeneral.cuh"
 #include "chrono_fsi/sph/math/SphCustomMath.cuh"
 #include "chrono_fsi/sph/utils/SphUtilsTypeConvert.cuh"
 
@@ -108,6 +109,8 @@ void FsiBodyStateD::Resize(size_t s) {
 }
 
 void FsiBodyStateD::CopyFromH(const FsiBodyStateH& bodyStateH) {
+    if (!bodyStateH.points.empty())
+        thrust::copy(bodyStateH.points.begin(), bodyStateH.points.end(), points.begin());
     thrust::copy(bodyStateH.pos.begin(), bodyStateH.pos.end(), pos.begin());
     thrust::copy(bodyStateH.lin_vel.begin(), bodyStateH.lin_vel.end(), lin_vel.begin());
     thrust::copy(bodyStateH.lin_acc.begin(), bodyStateH.lin_acc.end(), lin_acc.begin());
@@ -120,6 +123,7 @@ FsiBodyStateD& FsiBodyStateD::operator=(const FsiBodyStateD& other) {
     if (this == &other) {
         return *this;
     }
+    points = other.points;
     thrust::copy(other.pos.begin(), other.pos.end(), pos.begin());
     thrust::copy(other.lin_vel.begin(), other.lin_vel.end(), lin_vel.begin());
     thrust::copy(other.lin_acc.begin(), other.lin_acc.end(), lin_acc.begin());
@@ -458,6 +462,10 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
     else
         markersProximity_D->gridMarkerHashD.resize(numExtended);
     markersProximity_D->gridMarkerIndexD.resize(numExtended);
+    if (sphMarkers_D->Tiles()) {
+        sortedSphMarkers1_D->tiles.resize(numExtended);
+        sortedSphMarkers2_D->tiles.resize(numExtended);
+    }
     sortedSphMarkers2_D->posRadD.resize(numExtended);
     sortedSphMarkers2_D->velMasD.resize(numExtended);
     sortedSphMarkers2_D->rhoPresMuD.resize(numExtended);
@@ -517,6 +525,31 @@ void FsiDataManager::ResizeArrays(uint numExtended) {
 }
 
 //--------------------------------------------------------------------------------------------------------------------------------
+
+void FsiDataManager::InitializeCoordinateTiles() {
+    // Rigid BCEs are generated from body poses after the soil and wall upload.
+    auto positions = std::move(sphMarkers_H->initial_positions);
+    const auto& c = *countersH;
+    if (positions.empty() || positions.size() != c.startRigidMarkers || world_plan.ends.size() > 1 || c.numFsiMeshes1D || c.numFsiMeshes2D)
+        return;
+
+    const auto& p = *paramsH;
+    if (p.physics_problem != PhysicsProblem::CRM || p.integration_scheme == IntegrationScheme::IMPLICIT_SPH || p.use_init_pressure || p.x_periodic || p.y_periodic ||
+        p.z_periodic || p.use_variable_time_step || p.shifting_method != ShiftingMethod::XSPH || p.kernel_type != KernelType::CUBIC_SPLINE)
+        return;
+
+    thrust::host_vector<SphTile> tiles(c.numAllMarkers);
+    for (size_t i = 0; i < positions.size(); ++i) {
+        const auto& pos = positions[i];
+        auto& local = sphMarkers_H->posRadH[i];
+        auto& tile = tiles[i];
+        if (!SphTile::Split(pos.x(), tile.x, local.x) || !SphTile::Split(pos.y(), tile.y, local.y) || !SphTile::Split(pos.z(), tile.z, local.z))
+            throw std::out_of_range("CRM position exceeds the coordinate tile range.");
+    }
+    sphMarkers_D->tiles = tiles;
+    fsiBodyState_H->points.resize(c.numFsiBodies);
+    fsiBodyState_D->points.resize(c.numFsiBodies);
+}
 
 void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
                                 unsigned int num_fsi_meshes1D,
@@ -584,6 +617,7 @@ void FsiDataManager::Initialize(unsigned int num_fsi_bodies,
         throw std::runtime_error("Mismatch in total number of markers.");
     }
 
+    InitializeCoordinateTiles();
     sphMarkers_D->resize(num_all_markers);
     sphMarkers_H->resize(input_size);
     markersProximity_D->resize(num_all_markers);
@@ -752,7 +786,8 @@ void FsiDataManager::UpdateActiveDomains() {
     if (num_bodies > 0) {
         thrust::host_vector<ActiveDomain> abs_ad_body_H(ad_body_H.size());
         for (size_t ib = 0; ib < num_bodies; ib++) {
-            const Real3& pos = fsiBodyState_H->pos[ib];
+            // Tiled markers are tested relative to the body. Rotate its box without translating it.
+            const Real3 pos = fsiBodyState_H->points.empty() ? fsiBodyState_H->pos[ib] : mR3(0);
             const Real4& rot = fsiBodyState_H->rot[ib];
             abs_ad_body_H[ib].inverted = ad_body_H[ib].inverted;
             TransformAABB(ad_body_H[ib].inverted, ad_body_H[ib].a_min, ad_body_H[ib].a_max, pos, rot, abs_ad_body_H[ib].a_min, abs_ad_body_H[ib].a_max);
@@ -829,6 +864,10 @@ static std::vector<Real3> CopyRange(const thrust::device_vector<Real3>& data_D, 
 }
 
 // Keep the native device view in world coordinates without feeding rounded world positions back into SPH.
+struct TilePosition {
+    __host__ __device__ Real4 operator()(Real4 p, SphTile t) const { return mR4(p.x + t.x, p.y + t.y, p.z + t.z, p.w); }
+};
+
 struct WorldPosition {
     double x, y, z;
     __host__ __device__ Real4 operator()(Real4 pos) const {
@@ -841,6 +880,11 @@ struct WorldPosition {
 
 const thrust::device_vector<Real4>& FsiDataManager::WorldPositions() {
     auto& local = sphMarkers_D->posRadD;
+    if (sphMarkers_D->Tiles()) {
+        world_pos.resize(local.size());
+        thrust::transform(local.begin(), local.end(), sphMarkers_D->tiles.begin(), world_pos.begin(), TilePosition());
+        return world_pos;
+    }
     if (!streaming)
         return local;
     world_pos.resize(local.size());
@@ -849,7 +893,22 @@ const thrust::device_vector<Real4>& FsiDataManager::WorldPositions() {
 }
 
 std::vector<Real3> FsiDataManager::GetPositions(MarkerGroup group) {
-    return CopyRange(sphMarkers_D->posRadD, GetMarkerRange(group));
+    return CopyRange(sphMarkers_D->Tiles() ? WorldPositions() : sphMarkers_D->posRadD, GetMarkerRange(group));
+}
+
+std::vector<ChVector3d> FsiDataManager::GetTilePositions(MarkerGroup group) {
+    const auto range = GetMarkerRange(group);
+    const auto offsets = CopyRange(sphMarkers_D->posRadD, range);
+    const auto& src = sphMarkers_D->tiles;
+    thrust::host_vector<SphTile> tiles(src.begin() + range.first, src.begin() + range.second);
+    std::vector<ChVector3d> result;
+    result.reserve(offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const auto& t = tiles[i];
+        const auto& p = offsets[i];
+        result.emplace_back(double(t.x) + p.x, double(t.y) + p.y, double(t.z) + p.z);
+    }
+    return result;
 }
 
 std::vector<Real3> FsiDataManager::GetVelocities(MarkerGroup group) {
@@ -945,7 +1004,7 @@ std::vector<Real3> FsiDataManager::GetPositions(const std::vector<int>& indices)
     thrust::device_vector<int> indices_D(indices.begin(), indices.end());
 
     // Gather the specified positions and drop the radius
-    const auto& allpos4_D = sphMarkers_D->posRadD;
+    const auto& allpos4_D = sphMarkers_D->Tiles() ? WorldPositions() : sphMarkers_D->posRadD;
     thrust::device_vector<Real4> pos4_D(indices.size());
     thrust::gather(thrust::device, indices_D.begin(), indices_D.end(), allpos4_D.begin(), pos4_D.begin());
     thrust::device_vector<Real3> pos_D(indices.size());
@@ -998,11 +1057,9 @@ std::vector<Real3> FsiDataManager::GetMesh2DForces() {
 //--------------------------------------------------------------------------------------------------------------------------------
 
 struct in_box {
-    in_box() {}
-
-    __device__ bool operator()(const Real4 v) const {
-        // Convert location in box frame
-        auto d = mR3(v) - pos;
+    __device__ bool operator()(int i) const {
+        // Subtract the query center before narrowing distant positions to solver precision.
+        Real3 d = tiles ? SolverPosition(mR3(positions[i]), tiles, i, center) : mR3(positions[i]) - pos;
         auto w = mR3(                              //
             ax.x * d.x + ax.y * d.y + ax.z * d.z,  //
             ay.x * d.x + ay.y * d.y + ay.z * d.z,  //
@@ -1012,6 +1069,9 @@ struct in_box {
         return (w.x >= -hsize.x && w.x <= +hsize.x) && (w.y >= -hsize.y && w.y <= +hsize.y) && (w.z >= -hsize.z && w.z <= +hsize.z);
     }
 
+    const Real4* positions;
+    const SphTile* tiles;
+    SphGridOrigin center;
     Real3 hsize;
     Real3 pos;
     Real3 ax;
@@ -1019,23 +1079,12 @@ struct in_box {
     Real3 az;
 };
 
-std::vector<int> FsiDataManager::FindParticlesInBox(MarkerGroup group, const Real3& hsize, const Real3& pos, const Real3& ax, const Real3& ay, const Real3& az) {
+std::vector<int> FsiDataManager::FindParticlesInBox(MarkerGroup group, const Real3& hsize, const ChVector3d& pos, const Real3& ax, const Real3& ay, const Real3& az) {
     auto range = GetMarkerRange(group);
-    const auto& pos_D = sphMarkers_D->posRadD;
-
-    // Extract indices of markers in the specified group that are inside the OBB
     thrust::device_vector<int> indices_D(range.second - range.first);
-    in_box predicate;
-    predicate.hsize = hsize;
-    predicate.pos = pos;
-    predicate.ax = ax;
-    predicate.ay = ay;
-    predicate.az = az;
-    auto end = thrust::copy_if(thrust::device,                                                                                       //
-                               thrust::counting_iterator<int>((int)range.first), thrust::counting_iterator<int>((int)range.second),  //
-                               pos_D.begin() + range.first,                                                                          //
-                               indices_D.begin(),                                                                                    //
-                               predicate);
+    in_box predicate{thrust::raw_pointer_cast(sphMarkers_D->posRadD.data()), sphMarkers_D->Tiles(), {pos.x(), pos.y(), pos.z()}, hsize, ToReal3(pos), ax, ay, az};
+    auto first = thrust::counting_iterator<int>(int(range.first));
+    auto end = thrust::copy_if(thrust::device, first, first + indices_D.size(), indices_D.begin(), predicate);
 
     // Copy to output
     std::vector<int> indices_H(end - indices_D.begin());
@@ -1047,6 +1096,7 @@ size_t FsiDataManager::GetCurrentGPUMemoryUsage() const {
     size_t total_bytes = terrain_bytes + world_ends_D.capacity() * sizeof(SphWorldEnd);
 
     // SPH marker data
+    total_bytes += (sphMarkers_D->tiles.capacity() + sortedSphMarkers1_D->tiles.capacity() + sortedSphMarkers2_D->tiles.capacity()) * sizeof(SphTile);
     total_bytes += sphMarkers_D->posRadD.capacity() * sizeof(Real4);
     total_bytes += world_pos.capacity() * sizeof(Real4);
     total_bytes += sphMarkers_D->velMasD.capacity() * sizeof(Real3);
@@ -1081,6 +1131,7 @@ size_t FsiDataManager::GetCurrentGPUMemoryUsage() const {
     total_bytes += markersProximity_D->mapOriginalToSorted.capacity() * sizeof(uint);
 
     // FSI body state data
+    total_bytes += fsiBodyState_D->points.capacity() * sizeof(SphBodyPoint);
     total_bytes += fsiBodyState_D->pos.capacity() * sizeof(Real3);
     total_bytes += fsiBodyState_D->lin_vel.capacity() * sizeof(Real3);
     total_bytes += fsiBodyState_D->lin_acc.capacity() * sizeof(Real3);

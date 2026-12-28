@@ -38,6 +38,8 @@ class ChFsiFluidSystemSPH;
 /// Lazy ownership assigns soil to tiles by position at each shift. Keep moving soil inside the resident window.
 /// Lazy beds traverse equal-cell neighbors in original tile and lattice order, independent of slot reuse.
 /// Compare against the same lattice order and neighbor search schedule when checking reproducibility.
+/// In supported FP32 runs, lazy shifts preserve each marker's integer frame and local offset.
+/// The frame size is independent of tile_cells. Use GetParticlePositions to resolve distant tracks.
 /// Lazy shifts may change particle indices and counts. Reacquire marker views after a shift.
 /// Forces and free-surface flags are valid again after the next solver step.
 class CH_FSI_API ChFsiTerrainWindow {

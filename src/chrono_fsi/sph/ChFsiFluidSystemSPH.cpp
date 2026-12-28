@@ -2254,6 +2254,11 @@ void ChFsiFluidSystemSPH::AddSPHParticle(const ChVector3d& pos,
     if (m_paramsH->physics_problem == PhysicsProblem::CRM && m_paramsH->rheology_model_crm == RheologyCRM::MCC)
         ChAssertAlways(pressure > 0 && consolidation_pressure >= pressure);
 
+    // Coupling and boundary markers may be added after the soil. Keep the input precision until initialization.
+    if constexpr (sizeof(Real) == sizeof(float)) {
+        if (m_paramsH->physics_problem == PhysicsProblem::CRM && m_data_mgr->world_plan.ends.size() <= 1)
+            m_data_mgr->sphMarkers_H->initial_positions.push_back(pos);
+    }
     m_data_mgr->AddSphParticle(ToReal3(pos), density, pressure, viscosity, ToReal3(vel), ToReal3(tau_diag), ToReal3(tau_offdiag), consolidation_pressure);
 }
 
@@ -2271,8 +2276,12 @@ void ChFsiFluidSystemSPH::AddBoxSPH(const ChVector3d& boxCenter, const ChVector3
 //------------------------------------------------------------------------------
 
 void ChFsiFluidSystemSPH::AddBCEBoundary(const std::vector<ChVector3d>& points, const ChFramed& frame) {
-    for (const auto& p : points)
-        m_data_mgr->AddBceMarker(MarkerType::BCE_WALL, ToReal3(frame.TransformPointLocalToParent(p)), {0, 0, 0});
+    for (const auto& p : points) {
+        const auto pos = frame.TransformPointLocalToParent(p);
+        if (!m_data_mgr->sphMarkers_H->initial_positions.empty())
+            m_data_mgr->sphMarkers_H->initial_positions.push_back(pos);
+        m_data_mgr->AddBceMarker(MarkerType::BCE_WALL, ToReal3(pos), {0, 0, 0});
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -3239,6 +3248,8 @@ size_t ChFsiFluidSystemSPH::GetNumBoundaryMarkers() const {
 
 std::vector<ChVector3d> ChFsiFluidSystemSPH::GetParticlePositions(MarkerGroup group) const {
     SynchronizeCopyStream();
+    if (m_data_mgr->sphMarkers_D->Tiles())
+        return m_data_mgr->GetTilePositions(group);
     auto pos3 = m_data_mgr->GetPositions(group);
     std::vector<ChVector3d> pos;
     pos.reserve(pos3.size());
@@ -3325,18 +3336,17 @@ std::vector<ChVector3d> ChFsiFluidSystemSPH::GetParticleStressOffDiagonal(Marker
 
 std::vector<int> ChFsiFluidSystemSPH::FindParticlesInBox(const ChFrame<>& frame, const ChVector3d& size, MarkerGroup group) {
     SynchronizeCopyStream();
-    const ChVector3d Pos = frame.GetPos() - m_data_mgr->terrain_origin;
+    const ChVector3d Pos = frame.GetPos() - m_data_mgr->MarkerOrigin();
     ChVector3d Ax = frame.GetRotMat().GetAxisX();
     ChVector3d Ay = frame.GetRotMat().GetAxisY();
     ChVector3d Az = frame.GetRotMat().GetAxisZ();
 
     auto hsize = 0.5 * mR3(size.x(), size.y(), size.z());
-    auto pos = mR3(Pos.x(), Pos.y(), Pos.z());
     auto ax = mR3(Ax.x(), Ax.y(), Ax.z());
     auto ay = mR3(Ay.x(), Ay.y(), Ay.z());
     auto az = mR3(Az.x(), Az.y(), Az.z());
 
-    return m_data_mgr->FindParticlesInBox(group, hsize, pos, ax, ay, az);
+    return m_data_mgr->FindParticlesInBox(group, hsize, Pos, ax, ay, az);
 }
 
 static std::vector<Real3> WorldPositions(std::vector<Real3> positions, const ChVector3d& origin) {
@@ -3349,7 +3359,7 @@ static std::vector<Real3> WorldPositions(std::vector<Real3> positions, const ChV
 
 std::vector<Real3> ChFsiFluidSystemSPH::GetPositions(MarkerGroup group) const {
     SynchronizeCopyStream();
-    return WorldPositions(m_data_mgr->GetPositions(group), m_data_mgr->terrain_origin);
+    return WorldPositions(m_data_mgr->GetPositions(group), m_data_mgr->MarkerOrigin());
 }
 
 ChFsiSphMarkerDeviceView ChFsiFluidSystemSPH::GetMarkerDeviceView() const {
@@ -3399,7 +3409,7 @@ std::vector<int> ChFsiFluidSystemSPH::GetFreeSurfaceFlags(MarkerGroup group) con
 
 std::vector<Real3> ChFsiFluidSystemSPH::GetPositions(const std::vector<int>& indices) const {
     SynchronizeCopyStream();
-    return WorldPositions(m_data_mgr->GetPositions(indices), m_data_mgr->terrain_origin);
+    return WorldPositions(m_data_mgr->GetPositions(indices), m_data_mgr->MarkerOrigin());
 }
 
 std::vector<Real3> ChFsiFluidSystemSPH::GetVelocities(const std::vector<int>& indices) const {

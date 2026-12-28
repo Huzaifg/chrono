@@ -138,6 +138,7 @@ set(FSISPH_PHYSICS_FILES
     physics/SphForceISPH.cuh
     physics/SphFsiInterface.cuh
     physics/SphGeneral.cuh
+    physics/SphTileCoordinates.h
     physics/SphMarkerType.cuh
     physics/SphWorldLayout.h
     physics/SphParticleRelocator.cuh
