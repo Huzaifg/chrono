@@ -581,7 +581,7 @@ void SphForceWCSPH::ForceSPH(std::shared_ptr<SphMarkerDataD> sortedSphMarkersD, 
         // This fixed-step path can reuse each fluid pair for XSPH without reading a neighbor's derivatives.
         const auto& p = *m_data_mgr.paramsH;
         if (!p.use_variable_time_step && p.shifting_method == ShiftingMethod::XSPH && p.kernel_type == KernelType::CUBIC_SPLINE &&
-            p.viscosity_method == ViscosityMethod::ARTIFICIAL_BILATERAL) {
+            (p.viscosity_method == ViscosityMethod::ARTIFICIAL_BILATERAL || p.viscosity_method == ViscosityMethod::ARTIFICIAL_UNILATERAL)) {
             CrmCalcRHS<true>(sortedSphMarkersD);
             return;
         }
