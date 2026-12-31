@@ -142,6 +142,19 @@ struct Arrays {
     Real3* history;
     Anchor* anchors;
     Real* local_z;
+    SphTile* frames;
+
+    // Ownership uses the terrain lattice, which need not align with the one-meter coordinate frames.
+    __device__ bool Locate(int i, Tile center, double pitch, double edge, int& x, int& y) const {
+        const auto p = pos[i];
+        double px = frames ? fma(-double(center.x), pitch, double(frames[i].x)) + p.x : double(p.x);
+        double py = frames ? fma(-double(center.y), pitch, double(frames[i].y)) + p.y : double(p.y);
+        if (!(px >= -edge && px < edge && py >= -edge && py < edge && isfinite(p.z)))
+            return false;
+        x = int(floor(px / pitch + 0.5));
+        y = int(floor(py / pitch + 0.5));
+        return true;
+    }
 
     // Preserve the tile-local value when a handoff is the only source of rounding.
     __device__ Real CaptureZ(int i, Real z, Real offset) const {
@@ -163,6 +176,16 @@ struct Arrays {
 struct Grid {
     int cells, layers, bottom, columns, soil, wall, total_soil, side;
     Real dx;
+    double pitch;
+
+    // Use the unrounded terrain pitch before splitting the world position.
+    __host__ __device__ SphTile Place(Real4& p, Tile tile, double datum) const {
+        SphTile frame{};
+        if (!SphTile::Split(fma(double(tile.x), pitch, double(p.x)), frame.x, p.x) || !SphTile::Split(fma(double(tile.y), pitch, double(p.y)), frame.y, p.y) ||
+            !SphTile::Split(datum + p.z, frame.z, p.z))
+            p.x = Real(NAN);
+        return frame;
+    }
 
     __host__ __device__ Real Coordinate(int cell) const {
         return (Real(cell) + Real(0.5) - Real(0.5) * cells) * dx;
@@ -401,10 +424,10 @@ class ChFsiTerrainWindow::Impl {
             !std::isfinite(cfg.vertical_origin_step) || cfg.clearance <= 0 || !std::isfinite(cfg.clearance))
             throw std::invalid_argument("Invalid CRM streaming window dimensions.");
         int columns = cells * cells;
-        grid = {cells, cfg.layers, bottom, columns, columns * cfg.layers, columns * bottom, n * n * columns * cfg.layers, n, p.d0};
+        grid = {cells, cfg.layers, bottom, columns, columns * cfg.layers, columns * bottom, n * n * columns * cfg.layers, n, p.d0, cells * sph.m_initial_spacing};
         // A rounded spacing multiplied by a distant tile index would move the entire lattice.
         spacing = sph.m_initial_spacing;
-        pitch = cells * spacing;
+        pitch = grid.pitch;
         int max_tiles = n * n;
         if (positions) {
             if (positions->empty() || cfg.ownership != Ownership::LAZY || span < n || span % 2 == 0 || span > INT_MAX / cells - 2)
@@ -475,6 +498,10 @@ class ChFsiTerrainWindow::Impl {
         soil_bounds = ResidentBounds();
         domain = sph.GetComputationalDomain();
         std::vector<Anchor> initial(grid.total_soil);
+        auto& inputs = mgr.sphMarkers_H->initial_positions;
+        const bool precise = spatial && sizeof(Real) == sizeof(float);
+        if (precise)
+            inputs.reserve(size_t(grid.total_soil) + slots.size() * grid.wall);
         for (int pass = 0; pass < 2; ++pass) {
             for (int slot = 0; slot < int(slots.size()); ++slot) {
                 Tile relative = slots[slot] - center;
@@ -482,6 +509,11 @@ class ChFsiTerrainWindow::Impl {
                     int col = i % columns;
                     int k = i / columns + (pass ? cfg.layers : 0);
                     Real z = levels[slot * columns + col] - (Real(k) + Real(0.5)) * grid.dx;
+                    if (precise) {
+                        const auto tile = slots[slot];
+                        inputs.emplace_back(std::fma(double(tile.x), pitch, double(grid.Coordinate(col % cells))),
+                                            std::fma(double(tile.y), pitch, double(grid.Coordinate(col / cells))), elevations[slot].datum + z);
+                    }
                     if (cfg.vertical_origin_step > 0) {
                         if (!pass)
                             initial_z[slot * grid.soil + i] = z;
@@ -667,8 +699,13 @@ class ChFsiTerrainWindow::Impl {
 
     Arrays Markers() {
         auto& d = *sph.m_data_mgr->sphMarkers_D;
-        return {Raw(d.posRadD), Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD), Raw(d.tauXyXzYzD),
-                Raw(d.pcEvSvD), Raw(anchors), local_z.empty() ? nullptr : Raw(local_z)};
+        // The solver selects its representation at initialization, after all bodies have been registered.
+        if (d.Tiles() && !anchors.empty()) {
+            thrust::device_vector<Anchor>().swap(anchors);
+            thrust::device_vector<Real>().swap(local_z);
+        }
+        return {Raw(d.posRadD), Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD), Raw(d.tauXyXzYzD), Raw(d.pcEvSvD), Raw(anchors), local_z.empty() ? nullptr : Raw(local_z),
+                d.Tiles()};
     }
 
     void Exchange(Tile target, double available) {

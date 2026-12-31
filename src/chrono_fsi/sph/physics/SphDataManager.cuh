@@ -20,6 +20,7 @@
 #ifndef CH_FSI_DATA_MANAGER_H
 #define CH_FSI_DATA_MANAGER_H
 
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,7 @@
 #include "chrono/geometry/ChGeometry.h"
 
 #include "chrono_fsi/sph/ChFsiParamsSPH.h"
+#include "chrono_fsi/sph/physics/SphTileCoordinates.h"
 
 #include "chrono_fsi/sph/physics/SphMarkerType.cuh"
 #include "chrono_fsi/sph/physics/SphWorldLayout.h"
@@ -82,6 +84,9 @@ typedef thrust::zip_iterator<iterTupleChronoBodiesH> zipIterChronoBodiesH;
 
 /// Struct to store the information of SPH particles on the device
 struct SphMarkerDataD {
+    thrust::device_vector<SphTile> tiles;
+    SphTile* Tiles() { return tiles.empty() ? nullptr : thrust::raw_pointer_cast(tiles.data()); }
+
     thrust::device_vector<Real4> posRadD;     ///< Vector of the positions of particles + characteristic radius
     thrust::device_vector<Real3> velMasD;     ///< Vector of the velocities of particles
     thrust::device_vector<Real4> rhoPresMuD;  ///< Vector of the rho+pressure+mu+type of particles
@@ -97,6 +102,7 @@ struct SphMarkerDataD {
 
 /// Struct to store the information of SPH particles on the host.
 struct SphMarkerDataH {
+    std::vector<ChVector3d> initial_positions;
     thrust::host_vector<Real4> posRadH;     ///< Vector of the positions of particles
     thrust::host_vector<Real3> velMasH;     ///< Vector of the velocities of particles
     thrust::host_vector<Real4> rhoPresMuH;  ///< Vector of the rho+pressure+mu+type of particles
@@ -107,8 +113,14 @@ struct SphMarkerDataH {
     void resize(size_t s);
 };
 
+struct SphBodyPoint {
+    SphTile tile;
+    Real3 offset;
+};
+
 /// Rigid body states on host.
 struct FsiBodyStateH {
+    thrust::host_vector<SphBodyPoint> points;
     thrust::host_vector<Real3> pos;      ///< body positions
     thrust::host_vector<Real3> lin_vel;  ///< body linear velocities
     thrust::host_vector<Real3> lin_acc;  ///< body linear accelerations
@@ -123,6 +135,8 @@ struct FsiBodyStateH {
 /// Rigid body states on device.
 /// Data are managed in an SOA, with each array containing corresponding data from all bodies in the system.
 struct FsiBodyStateD {
+    thrust::device_vector<SphBodyPoint> points;
+    const SphBodyPoint* Points() const { return points.empty() ? nullptr : thrust::raw_pointer_cast(points.data()); }
     thrust::device_vector<Real3> pos;      ///< body linear positions
     thrust::device_vector<Real3> lin_vel;  ///< body linear velocities
     thrust::device_vector<Real3> lin_acc;  ///< body linear accelerations
@@ -294,10 +308,11 @@ struct FsiDataManager {
     std::pair<size_t, size_t> GetMarkerRange(MarkerGroup group) const;
 
     /// Find indices of the markers in the specified group that are inside the specified OBB.
-    std::vector<int> FindParticlesInBox(MarkerGroup group, const Real3& hsize, const Real3& pos, const Real3& ax, const Real3& ay, const Real3& az);
+    std::vector<int> FindParticlesInBox(MarkerGroup group, const Real3& hsize, const ChVector3d& pos, const Real3& ax, const Real3& ay, const Real3& az);
 
     /// Extract positions of the markers in the specified group.
     std::vector<Real3> GetPositions(MarkerGroup group);
+    std::vector<ChVector3d> GetTilePositions(MarkerGroup group);
 
     /// Extract velocities of the markers in the specified group.
     std::vector<Real3> GetVelocities(MarkerGroup group);
@@ -411,11 +426,19 @@ struct FsiDataManager {
     thrust::device_vector<Real4> world_pos;  ///< allocated only for world-space device views
     const thrust::device_vector<Real4>& WorldPositions();
 
+    SphGridOrigin GridOrigin() const { return {terrain_origin.x(), terrain_origin.y(), terrain_origin.z()}; }
+    ChVector3d MarkerOrigin() const { return sphMarkers_D->tiles.empty() ? terrain_origin : VNULL; }
+
     /// Record the exchanged world position before converting to solver precision.
     void SetBodyPosition(size_t index, const ChVector3d& pos) {
         if (streaming)
             m_body_pos_world[index] = pos;
         fsiBodyState_H->pos[index] = ToReal3(pos - terrain_origin);
+        if (!fsiBodyState_H->points.empty()) {
+            auto& b = fsiBodyState_H->points[index];
+            if (!SphTile::Split(pos.x(), b.tile.x, b.offset.x) || !SphTile::Split(pos.y(), b.tile.y, b.offset.y) || !SphTile::Split(pos.z(), b.tile.z, b.offset.z))
+                throw std::out_of_range("Rigid body exceeds the CRM coordinate range.");
+        }
     }
 
     /// Express the last exchanged body positions in the new terrain frame.
@@ -488,6 +511,8 @@ struct FsiDataManager {
     thrust::device_vector<Real> accelerationTimeStepD;    ///< Courant time step for acceleration - unsorted
 
   private:
+    void InitializeCoordinateTiles();
+
     std::vector<ChVector3d> m_body_pos_world;  ///< Allocated only for streaming terrain.
 
     // Memory management parameters

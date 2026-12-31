@@ -19,7 +19,7 @@ struct Source {
     double datum;
     Tile tile;
     int ordinal;
-    int reserved = 0;
+    int frame_z = 0;  // position frame of a cached particle, independent of its lattice address
 };
 
 __global__ void InitializeSources(Source* sources, int live, int soil, const Tile* slots, const double* datums) {
@@ -101,6 +101,13 @@ struct Parcel {
     Source source;
 };
 
+// A parcel uses the existing frame fields to preserve offsets bit for bit across evictions.
+__device__ void PlaceParcel(Parcel& p, const Grid& grid) {
+    auto frame = grid.Place(p.state.pos, p.source.tile, p.source.datum);
+    p.state.frame = {frame.x, frame.y};
+    p.source.frame_z = frame.z;
+}
+
 struct Bed {
     Grid grid;
     Arrays markers;
@@ -111,6 +118,12 @@ struct Bed {
     __device__ Parcel Read(int i) const {
         Parcel p{markers.Read(i), sources[i]};
         auto& s = p.state;
+        if (markers.frames) {
+            auto frame = markers.frames[i];
+            s.frame = {frame.x, frame.y};
+            p.source.frame_z = frame.z;
+            return p;
+        }
         Anchor a = grid.Capture(s.pos, markers.anchors[i], p.source.tile - center);
         s.pos.x = a.x;
         s.pos.y = a.y;
@@ -128,6 +141,10 @@ struct Bed {
     __device__ Real4 Project(int i, const Parcel& p) const {
         const auto& s = p.state;
         sources[i] = p.source;
+        if (markers.frames) {
+            markers.frames[i] = {s.frame.x, s.frame.y, p.source.frame_z};
+            return s.pos;
+        }
         Anchor a{s.pos.x, s.pos.y, s.frame};
         markers.anchors[i] = a;
         auto pos = grid.Project(s.pos, a, p.source.tile - center);
@@ -154,16 +171,13 @@ __global__ void GatherLevels(int n, int columns, const int* source, const Real* 
 }
 
 // Old tile -> its outgoing slot, the retained sentinel, or an uncovered cell.
-__global__ void ClassifyUnion(const Real4* pos, int live, Tile center, int span, Real pitch, ResidentTiles resident, const int* slot_keys, int* keys, int invalid) {
+__global__ void ClassifyUnion(Arrays data, int live, Tile center, int span, double pitch, ResidentTiles resident, const int* slot_keys, int* keys, int invalid) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= live)
         return;
-    Real4 p = pos[i];
-    double edge = 0.5 * span * pitch;
     int key = invalid;
-    if (p.x >= -edge && p.x < edge && p.y >= -edge && p.y < edge && isfinite(p.z)) {
-        int x = int(floor(double(p.x) / pitch + 0.5));
-        int y = int(floor(double(p.y) / pitch + 0.5));
+    int x, y;
+    if (data.Locate(i, center, pitch, 0.5 * span * pitch, x, y)) {
         int slot = resident.Find(int64_t(center.x) + x, int64_t(center.y) + y);
         if (slot >= 0)
             key = slot_keys[slot];
@@ -194,20 +208,13 @@ struct Retained {
 };
 
 // Use half-open tiles in the local frame. Never round a distant world position to Real.
-__global__ void Classify(const Real4* pos, int live, int side, Real pitch, int center_slot, Tile shift, int* keys) {
+__global__ void Classify(Arrays data, int live, Tile center, int side, double pitch, int center_slot, Tile shift, int* keys) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= live)
         return;
     int r = side / 2;
-    Real4 p = pos[i];
-    double edge = (r + 0.5) * pitch;
-    if (!(p.x >= -edge && p.x < edge && p.y >= -edge && p.y < edge && isfinite(p.z))) {
-        keys[i] = side * side + 1;
-        return;
-    }
-    int x = int(floor(double(p.x) / pitch + 0.5));
-    int y = int(floor(double(p.y) / pitch + 0.5));
-    if (abs(x) > r || abs(y) > r) {
+    int x, y;
+    if (!data.Locate(i, center, pitch, (r + 0.5) * pitch, x, y) || abs(x) > r || abs(y) > r) {
         keys[i] = side * side + 1;
         return;
     }
@@ -218,10 +225,16 @@ __global__ void Classify(const Real4* pos, int live, int side, Real pitch, int c
     keys[i] = (center_slot % side + x + side) % side + side * ((center_slot / side + y + side) % side);
 }
 
-__device__ bool Pristine(const Parcel& p, Tile tile, double datum, const Grid& g, const State* profile, const Real* levels) {
+__device__ bool Pristine(const Parcel& p, Tile tile, double datum, const Bed& bed, const State* profile, const Real* levels) {
     if (p.source.tile.x != tile.x || p.source.tile.y != tile.y || p.source.datum != datum)
         return false;
-    auto initial = g.Initial(p.source.ordinal, profile, levels);
+    Parcel native{bed.grid.Initial(p.source.ordinal, profile, levels), {datum, tile, p.source.ordinal}};
+    if (bed.markers.frames) {
+        PlaceParcel(native, bed.grid);
+        if (native.source.frame_z != p.source.frame_z)
+            return false;
+    }
+    const auto& initial = native.state;
     const auto* a = reinterpret_cast<const unsigned char*>(&p.state);
     const auto* b = reinterpret_cast<const unsigned char*>(&initial);
     for (int l = 0; l < int(sizeof(State)); ++l)
@@ -245,7 +258,7 @@ __global__ void SaveSpatial(Bed old,
         return;
     int slot = sorted[j];
     auto p = old.Read(order[j]);
-    bool initial = Pristine(p, tiles[slot], datums[slot], old.grid, profile, levels + slot * old.grid.columns);
+    bool initial = Pristine(p, tiles[slot], datums[slot], old, profile, levels + slot * old.grid.columns);
     // Reuse the consumed sort key. A negative value encodes the original solver index.
     sorted[j] = initial ? p.source.ordinal : ~order[j];
     if (!initial)
@@ -320,6 +333,8 @@ __global__ void FillSpatial(Bed next,
     if (i < patch.native) {
         int ordinal = LatticeIndex(i, missing, patch.Missing(next.grid.soil));
         p = {next.grid.Initial(ordinal, profile, levels), {datum, tile, ordinal}};
+        if (next.markers.frames)
+            PlaceParcel(p, next.grid);
     } else {
         p = restored[i - patch.native];
     }
@@ -334,6 +349,11 @@ __global__ void SetFloor(Bed next, int live, int walls, const Tile* slots, const
         return;
     int slot = i / g.wall;
     State s = g.Initial(g.soil + i % g.wall, profile, heights + slot * g.columns);
+    if (next.markers.frames) {
+        next.markers.frames[live + i] = g.Place(s.pos, slots[slot], datums[slot]);
+        next.markers.Write(live + i, s);
+        return;
+    }
     auto rel = slots[slot] - next.center;
     s.pos.x = g.Translate(s.pos.x, rel.x);
     s.pos.y = g.Translate(s.pos.y, rel.y);
@@ -385,6 +405,8 @@ void ResizeBed(FsiDataManager& mgr, int live, int walls, int capacity, int max_w
         v.reserve(size_t(capacity) + max_walls + c.numRigidMarkers + extra);
         v.resize(live + c.numBceMarkers + extra);
     };
+    if (d.Tiles())
+        resize(d.tiles);
     resize(d.posRadD);
     resize(d.velMasD);
     resize(d.rhoPresMuD);
@@ -554,12 +576,13 @@ class SpatialTransfer {
             throw std::length_error("Incoming soil exceeds CRM spatial capacity.");
         auto zero = thrust::make_counting_iterator(0);
         if (live) {
+            double pitch = arrays.frames ? grid.pitch : double(grid.dx * grid.cells);
             if (layout) {
                 ResidentTiles resident{Raw(locations), int(slots.size())};
                 slot_map.assign(layout->slot_keys.begin(), layout->slot_keys.end());
-                ClassifyUnion<<<Blocks(live), 256>>>(arrays.pos, live, center, layout->span, grid.dx * grid.cells, resident, Raw(slot_map), Raw(keys), tiles + 1);
+                ClassifyUnion<<<Blocks(live), 256>>>(arrays, live, center, layout->span, pitch, resident, Raw(slot_map), Raw(keys), tiles + 1);
             } else {
-                Classify<<<Blocks(live), 256>>>(arrays.pos, live, grid.side, grid.dx * grid.cells, center_slot, target - center, Raw(keys));
+                Classify<<<Blocks(live), 256>>>(arrays, live, center, grid.side, pitch, center_slot, target - center, Raw(keys));
             }
             Check(gpuGetLastError());
         }
@@ -599,7 +622,7 @@ class SpatialTransfer {
             Check(gpuGetLastError());
         }
         int keep = std::min(live, next);
-        if (keep && (!(center == target) || z != next_z)) {
+        if (!arrays.frames && keep && (!(center == target) || z != next_z)) {
             KeepSpatial<<<Blocks(keep), 256>>>(old, after, keep, Raw(keys), tiles);
             Check(gpuGetLastError());
         }
@@ -617,7 +640,7 @@ class SpatialTransfer {
         if (resize) {
             ResizeBed(mgr, next, walls, capacity, tiles * grid.wall);
             auto& d = *mgr.sphMarkers_D;
-            after.markers = {Raw(d.posRadD), Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD), Raw(d.tauXyXzYzD), Raw(d.pcEvSvD), arrays.anchors, arrays.local_z};
+            after.markers = {Raw(d.posRadD), Raw(d.velMasD), Raw(d.rhoPresMuD), Raw(d.tauXxYyZzD), Raw(d.tauXyXzYzD), Raw(d.pcEvSvD), arrays.anchors, arrays.local_z, d.Tiles()};
             if (nrigid) {
                 MoveRigid<<<Blocks(nrigid), 256>>>(after.markers, int(c.startRigidMarkers), nrigid, Raw(rigid), false);
                 Check(gpuGetLastError());

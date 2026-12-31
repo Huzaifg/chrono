@@ -419,7 +419,10 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     /// Get the current total number of FEA mesh BCE markers.
     size_t GetNumFleaMeshMarkers() const;
 
-    /// Return the positions of the markers in the specified group.
+    /// Return world positions, adding any coordinate origins in double precision.
+    /// FP32 CRM uses one-meter frames with fixed-step explicit XSPH, the cubic spline and optional rigid BCEs.
+    /// Periodic boundaries, flexible bodies, material windows, batched worlds and depth-based pressure
+    /// initialization retain their existing coordinates.
     /// See MarkerGroup for the order of the returned markers; all marker getters use the same order.
     std::vector<ChVector3d> GetParticlePositions(MarkerGroup group = MarkerGroup::ALL) const;
 
@@ -568,12 +571,12 @@ class CH_FSI_API ChFsiFluidSystemSPH : public ChFsiFluidSystem {
     /// marker getters that take an array of indices.
     std::vector<int> FindParticlesInBox(const ChFrame<>& frame, const ChVector3d& size, MarkerGroup group = MarkerGroup::ALL);
 
-    /// Extract world positions in solver precision. For distant streaming windows use GetParticlePositions
+    /// Extract world positions in solver precision. For distant particles use GetParticlePositions
     /// to add the tile origin in double precision.
     std::vector<Real3> GetPositions(MarkerGroup group = MarkerGroup::ALL) const;
 
-    /// Return world marker positions on the device, in solver precision. Streaming windows project
-    /// local positions on demand, so request a fresh view after each step or window shift.
+    /// Return world marker positions on the device, in solver precision. Local positions are projected
+    /// on demand, so request a fresh view after each step or window shift.
     /// This accessor does not copy marker data to the host. The returned device pointer remains owned by this SPH system
     /// and is valid until marker storage is resized or the SPH system is destroyed.
     ChFsiSphMarkerDeviceView GetMarkerDeviceView() const;

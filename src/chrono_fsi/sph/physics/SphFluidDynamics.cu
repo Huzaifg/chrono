@@ -92,6 +92,8 @@ void SphFluidDynamics::ProximitySearch() {
 // -----------------------------------------------------------------------------
 
 void SphFluidDynamics::CopySortedMarkers(const std::shared_ptr<SphMarkerDataD>& in, std::shared_ptr<SphMarkerDataD>& out) {
+    if (in->Tiles())
+        thrust::copy_n(in->tiles.begin(), m_data_mgr.countersH->numExtendedParticles, out->tiles.begin());
     thrust::copy(in->posRadD.begin(), in->posRadD.begin() + m_data_mgr.countersH->numExtendedParticles, out->posRadD.begin());
     thrust::copy(in->velMasD.begin(), in->velMasD.begin() + m_data_mgr.countersH->numExtendedParticles, out->velMasD.begin());
     thrust::copy(in->rhoPresMuD.begin(), in->rhoPresMuD.begin() + m_data_mgr.countersH->numExtendedParticles, out->rhoPresMuD.begin());
@@ -241,7 +243,10 @@ __device__ void checkActivityD(const Real3& pos,
         active = ext_active = 1;
 }
 
-__global__ void UpdateActivityD(const Real4* posRadD,
+__global__ void UpdateActivityD(SphGridOrigin origin,
+                                const SphTile* tiles,
+                                const SphBodyPoint* bodies,
+                                const Real4* posRadD,
                                 Real3* velMasD,
                                 const uint* rigid_body_ids,
                                 const Real3* pos_bodies_D,
@@ -259,7 +264,7 @@ __global__ void UpdateActivityD(const Real4* posRadD,
     }
 
     // Particle position
-    Real3 pos = mR3(posRadD[index]);
+    Real3 pos = SolverPosition(mR3(posRadD[index]), tiles, index, origin);
 
     // Solid BCEs must remain in the sorted arrays for force reduction, even outside the active region.
     int32_t active = 1;
@@ -270,17 +275,30 @@ __global__ void UpdateActivityD(const Real4* posRadD,
         const uint first = layout.FirstBody(world);
         const uint last = layout.FirstBody(world + 1);
         const bool has_cylinder = active_radius > 0 && first < last;
-        if (has_ad)
+        if (has_ad && tiles) {
+            active = extended = 0;
+            for (uint i = first; i < last && !active; ++i) {
+                const auto& box = ad_body_D[i];
+                if (box.inverted)
+                    continue;
+                const Real3 d = tiles[index].Difference(mR3(posRadD[index]), bodies[i].tile, bodies[i].offset);
+                active |= inAABB(d, box.a_min, box.a_max);
+                extended |= inAABB(d, box.e_min, box.e_max);
+            }
+        } else if (has_ad)
             checkActivityD(pos, world, has_cylinder, ad_body_D, ad_node1D_D, ad_node2D_D, active, extended);
         else if (has_cylinder)
             active = extended = 0;
         if (has_cylinder && !active) {
             const Real outer = active_radius + 2 * paramsD.h_multiplier * paramsD.h;
             for (uint i = first; i < last && !active; ++i) {
-                Real dx = pos.x - pos_bodies_D[i].x;
-                Real dy = pos.y - pos_bodies_D[i].y;
-                dx -= MinimumImageShift(dx, paramsD.x_periodic ? paramsD.boxDims.x : Real(0));
-                dy -= MinimumImageShift(dy, paramsD.y_periodic ? paramsD.boxDims.y : Real(0));
+                const Real3 delta = tiles ? tiles[index].Difference(mR3(posRadD[index]), bodies[i].tile, bodies[i].offset) : pos - pos_bodies_D[i];
+                Real dx = delta.x;
+                Real dy = delta.y;
+                if (!tiles) {
+                    dx -= MinimumImageShift(dx, paramsD.x_periodic ? paramsD.boxDims.x : Real(0));
+                    dy -= MinimumImageShift(dy, paramsD.y_periodic ? paramsD.boxDims.y : Real(0));
+                }
                 Real dist2 = dx * dx + dy * dy;
                 active = dist2 <= active_radius * active_radius;
                 extended |= dist2 <= outer * outer;
@@ -313,15 +331,15 @@ void SphFluidDynamics::UpdateActivity(std::shared_ptr<SphMarkerDataD> sphMarkers
     computeGridSize((uint)m_data_mgr.countersH->numAllMarkers, 256, numBlocks, numThreads);
 
     const Real radius = ad_suspended ? Real(0) : m_data_mgr.active_radius;
-    UpdateActivityD<<<numBlocks, numThreads>>>(                                                                          //
-        mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD),                                                    //
-        thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()),                                                  //
-        mR3CAST(m_data_mgr.fsiBodyState_D->pos), radius, m_data_mgr.has_ad && !ad_suspended,                             //
-        thrust::raw_pointer_cast(m_data_mgr.ad_body_D.data()),                                                           //
-        thrust::raw_pointer_cast(m_data_mgr.ad_node1D_D.data()),                                                         //
-        thrust::raw_pointer_cast(m_data_mgr.ad_node2D_D.data()),                                                         //
-        INT_32CAST(m_data_mgr.activityIdentifierOriginalD), INT_32CAST(m_data_mgr.extendedActivityIdentifierOriginalD),  //
-        mR4CAST(sphMarkersD->rhoPresMuD));
+    UpdateActivityD<<<numBlocks, numThreads>>>(m_data_mgr.GridOrigin(), sphMarkersD->Tiles(), m_data_mgr.fsiBodyState_D->Points(),                              //
+                                               mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD),                                                    //
+                                               thrust::raw_pointer_cast(m_data_mgr.rigid_BCEsolids_D.data()),                                                   //
+                                               mR3CAST(m_data_mgr.fsiBodyState_D->pos), radius, m_data_mgr.has_ad && !ad_suspended,                             //
+                                               thrust::raw_pointer_cast(m_data_mgr.ad_body_D.data()),                                                           //
+                                               thrust::raw_pointer_cast(m_data_mgr.ad_node1D_D.data()),                                                         //
+                                               thrust::raw_pointer_cast(m_data_mgr.ad_node2D_D.data()),                                                         //
+                                               INT_32CAST(m_data_mgr.activityIdentifierOriginalD), INT_32CAST(m_data_mgr.extendedActivityIdentifierOriginalD),  //
+                                               mR4CAST(sphMarkersD->rhoPresMuD));
     if (m_check_errors)
         gpuCheckError();
 }
@@ -649,7 +667,8 @@ __device__ void TauEulerStep(Real dT,
 // derivative. That is important to keep the derivVelRhoD to be the force/mass for fsi forces.
 // - calculate the force, that is f=m dv/dt
 // - derivVelRhoD[index] *= paramsD.markerMass;
-__global__ void EulerStep_D(Real4* posRadD,
+__global__ void EulerStep_D(SphTile* tiles,
+                            Real4* posRadD,
                             Real3* velMasD,
                             Real4* rhoPresMuD,
                             Real3* tauXxYyZzD,
@@ -674,6 +693,8 @@ __global__ void EulerStep_D(Real4* posRadD,
 
     // Euler step for position
     PositionEulerStep(dT, velMasD[index] + vel_XSPH_D[index], posRadD[index]);
+    if (tiles && !tiles[index].Normalize(posRadD[index]) && error_flag)
+        *error_flag = true;
 
     // Euler step for velocity
     VelocityEulerStep(dT, mR3(derivVelRhoD[index]), velMasD[index]);
@@ -698,7 +719,8 @@ __global__ void EulerStep_D(Real4* posRadD,
 //    v_{n+1} = v_n + h * F_{n+1/2}
 // After the position and velocity updates, the mid-point update for density (CFD) or stress (CRM) are equivalent to the
 // velocity update above (i.e., an Euler step).
-__global__ void MidpointStep_D(Real4* posRadD,
+__global__ void MidpointStep_D(SphTile* tiles,
+                               Real4* posRadD,
                                Real3* velMasD,
                                Real4* rhoPresMuD,
                                Real3* tauXxYyZzD,
@@ -724,6 +746,8 @@ __global__ void MidpointStep_D(Real4* posRadD,
     // Advance position
     //// TODO: what about XSPH?
     PositionMidpointStep(dT, velMasD[index] + vel_XSPH_D[index], mR3(derivVelRhoD[index]), posRadD[index]);
+    if (tiles && !tiles[index].Normalize(posRadD[index]) && error_flag)
+        *error_flag = true;
 
     // Advance velocity
     VelocityEulerStep(dT, mR3(derivVelRhoD[index]), velMasD[index]);
@@ -754,10 +778,10 @@ void SphFluidDynamics::EulerStep(std::shared_ptr<SphMarkerDataD> sortedMarkers, 
         error_flagD = m_errflagD;
     }
 
-    EulerStep_D<<<numBlocks, numThreads>>>(mR4CAST(sortedMarkers->posRadD), mR3CAST(sortedMarkers->velMasD), mR4CAST(sortedMarkers->rhoPresMuD), mR3CAST(sortedMarkers->tauXxYyZzD),
-                                           mR3CAST(sortedMarkers->tauXyXzYzD), mR3CAST(sortedMarkers->pcEvSvD), mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(m_data_mgr.derivVelRhoD),
-                                           mR3CAST(m_data_mgr.derivTauXxYyZzD), mR3CAST(m_data_mgr.derivTauXyXzYzD), U1CAST(m_data_mgr.freeSurfaceIdD),
-                                           INT_32CAST(m_data_mgr.activityIdentifierSortedD), numActive, dT, error_flagD);
+    EulerStep_D<<<numBlocks, numThreads>>>(sortedMarkers->Tiles(), mR4CAST(sortedMarkers->posRadD), mR3CAST(sortedMarkers->velMasD), mR4CAST(sortedMarkers->rhoPresMuD),
+                                           mR3CAST(sortedMarkers->tauXxYyZzD), mR3CAST(sortedMarkers->tauXyXzYzD), mR3CAST(sortedMarkers->pcEvSvD), mR3CAST(m_data_mgr.vel_XSPH_D),
+                                           mR4CAST(m_data_mgr.derivVelRhoD), mR3CAST(m_data_mgr.derivTauXxYyZzD), mR3CAST(m_data_mgr.derivTauXyXzYzD),
+                                           U1CAST(m_data_mgr.freeSurfaceIdD), INT_32CAST(m_data_mgr.activityIdentifierSortedD), numActive, dT, error_flagD);
 
     if (m_check_errors) {
         gpuCheckError();
@@ -781,7 +805,7 @@ void SphFluidDynamics::MidpointStep(std::shared_ptr<SphMarkerDataD> sortedMarker
         error_flagD = m_errflagD;
     }
     MidpointStep_D<<<numBlocks, numThreads>>>(
-        mR4CAST(sortedMarkers->posRadD), mR3CAST(sortedMarkers->velMasD), mR4CAST(sortedMarkers->rhoPresMuD), mR3CAST(sortedMarkers->tauXxYyZzD),
+        sortedMarkers->Tiles(), mR4CAST(sortedMarkers->posRadD), mR3CAST(sortedMarkers->velMasD), mR4CAST(sortedMarkers->rhoPresMuD), mR3CAST(sortedMarkers->tauXxYyZzD),
         mR3CAST(sortedMarkers->tauXyXzYzD), mR3CAST(sortedMarkers->pcEvSvD), mR3CAST(m_data_mgr.vel_XSPH_D), mR4CAST(m_data_mgr.derivVelRhoD), mR3CAST(m_data_mgr.derivTauXxYyZzD),
         mR3CAST(m_data_mgr.derivTauXyXzYzD), U1CAST(m_data_mgr.freeSurfaceIdD), INT_32CAST(m_data_mgr.activityIdentifierSortedD), numActive, dT, error_flagD);
 
@@ -835,7 +859,9 @@ __global__ void CopySortedToOriginalISPH_D(MarkerGroupImpl group,
 }
 
 // Kernel to copy sorted data back to original order (WCSPH)
-__global__ void CopySortedToOriginalWCSPH_D(MarkerGroupImpl group,
+__global__ void CopySortedToOriginalWCSPH_D(SphTile* tiles,
+                                            const SphTile* sortedTiles,
+                                            MarkerGroupImpl group,
                                             const Real4* sortedPosRad,
                                             const Real3* sortedVelMas,
                                             const Real4* sortedRhoPresMu,
@@ -868,6 +894,8 @@ __global__ void CopySortedToOriginalWCSPH_D(MarkerGroupImpl group,
     tauXxYyZzOriginal[index] = sortedTauXxYyZz[id];
     tauXyXzYzOriginal[index] = sortedTauXyXXzYz[id];
     pcEvSvOriginal[index] = sortedPcEvSv[id];
+    if (tiles)
+        tiles[index] = sortedTiles[id];
 }
 
 void SphFluidDynamics::CopySortedToOriginal(MarkerGroupImpl group, std::shared_ptr<SphMarkerDataD> sortedSphMarkersD, std::shared_ptr<SphMarkerDataD> sphMarkersD) {
@@ -882,10 +910,11 @@ void SphFluidDynamics::CopySortedToOriginal(MarkerGroupImpl group, std::shared_p
             mR4CAST(m_data_mgr.derivVelRhoOriginalD), mR4CAST(m_data_mgr.sr_tau_I_mu_i_Original), U1CAST(m_data_mgr.markersProximity_D->gridMarkerIndexD));
     } else {
         CopySortedToOriginalWCSPH_D<<<numBlocks, numThreads, 0, m_copy_stream>>>(
-            group, mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD), mR4CAST(sortedSphMarkersD->rhoPresMuD), mR3CAST(sortedSphMarkersD->tauXxYyZzD),
-            mR3CAST(sortedSphMarkersD->tauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD), mR4CAST(m_data_mgr.derivVelRhoD), numActive, mR4CAST(sphMarkersD->posRadD),
-            mR3CAST(sphMarkersD->velMasD), mR4CAST(sphMarkersD->rhoPresMuD), mR3CAST(sphMarkersD->tauXxYyZzD), mR3CAST(sphMarkersD->tauXyXzYzD), mR3CAST(sphMarkersD->pcEvSvD),
-            mR4CAST(m_data_mgr.derivVelRhoOriginalD), U1CAST(m_data_mgr.markersProximity_D->gridMarkerIndexD));
+            sphMarkersD->Tiles(), sortedSphMarkersD->Tiles(), group, mR4CAST(sortedSphMarkersD->posRadD), mR3CAST(sortedSphMarkersD->velMasD),
+            mR4CAST(sortedSphMarkersD->rhoPresMuD), mR3CAST(sortedSphMarkersD->tauXxYyZzD), mR3CAST(sortedSphMarkersD->tauXyXzYzD), mR3CAST(sortedSphMarkersD->pcEvSvD),
+            mR4CAST(m_data_mgr.derivVelRhoD), numActive, mR4CAST(sphMarkersD->posRadD), mR3CAST(sphMarkersD->velMasD), mR4CAST(sphMarkersD->rhoPresMuD),
+            mR3CAST(sphMarkersD->tauXxYyZzD), mR3CAST(sphMarkersD->tauXyXzYzD), mR3CAST(sphMarkersD->pcEvSvD), mR4CAST(m_data_mgr.derivVelRhoOriginalD),
+            U1CAST(m_data_mgr.markersProximity_D->gridMarkerIndexD));
     }
     if (m_check_errors) {
         gpuCheckError();

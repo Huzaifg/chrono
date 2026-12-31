@@ -12,6 +12,12 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Local coordinates for distant CRM vehicles · [PR #11](https://github.com/Huzaifg/chrono/pull/11)
+
+- Eligible FP32 simulations track sub-millimeter motion even when vehicles share a bed tens of kilometers apart.
+- Each marker carries a one-meter coordinate frame. Crossing a frame boundary leaves terrain ownership unchanged.
+- Use `GetParticlePositions()` for double-precision world positions. Native device views retain solver precision.
+
 ### Stable CRM forces at zero pressure · [PR #10](https://github.com/Huzaifg/chrono/pull/10)
 
 - In μ(I) soil, a small stress trace can remain after pressure is clamped to zero.

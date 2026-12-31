@@ -72,6 +72,36 @@ void Check(const std::string& name, bool cond) {
     }
 }
 
+// Each step crosses a frame boundary but is smaller than one FP32 spacing at 20 km.
+void TestDistantParticles() {
+    ChSystemSMC solid;
+    ChFsiFluidSystemSPH soil;
+    ChFsiSystemSPH system(&solid, &soil);
+    system.SetVerbose(false);
+    system.SetGravitationalAcceleration(VNULL);
+    soil.SetCrmSPH(ChFsiFluidSystemSPH::SoilProperties());
+    ChFsiFluidSystemSPH::SPHParameters params;
+    params.initial_spacing = 1.0 / 32;
+    params.d0_multiplier = 1.25;
+    soil.SetSPHParameters(params);
+    const double start = 20000.5 - 0.000025;
+    for (int side : {-1, 1})
+        soil.AddSPHParticle(ChVector3d(side * start, 0, 0), ChVector3d(side * 0.1, 0, 0));
+    soil.SetComputationalDomain(ChAABB(ChVector3d(-20480, -1, -1), ChVector3d(20480, 1, 1)), BC_NONE);
+    system.SetStepSizeCFD(0.0005);
+    system.SetStepsizeMBD(0.0005);
+    system.Initialize();
+    system.DoStepDynamics(0.0005);
+    const auto pos = soil.GetParticlePositions();
+    const double end = start + 0.00005;
+    Check("sub-millimeter motion across distant coordinate frames", pos.size() == 2 && std::abs(pos[0].x() + end) < 1e-7 && std::abs(pos[1].x() - end) < 1e-7);
+    const ChVector3d box(1e-5, 1, 1);
+    const auto selected = soil.FindParticlesInBox(ChFramed(ChVector3d(end, 0, 0), QUNIT), box);
+    Check("distant box distinguishes the two positions", selected.size() == 1 && soil.FindParticlesInBox(ChFramed(ChVector3d(start, 0, 0), QUNIT), box).empty());
+    const auto points = soil.GetPositions(selected);
+    Check("selected marker has world coordinates", points.size() == 1 && pos.size() == 2 && points.front().x == Real(pos[1].x()));
+}
+
 using Ownership = ChFsiTerrainWindow::Ownership;
 
 // Move the entire original bed out of the window and back without integrating during the trip.
@@ -289,6 +319,8 @@ auto TestSharedWindows(bool move, int span) {
 }
 
 int main(int argc, char* argv[]) {
+    TestDistantParticles();
+
     // The next step must match an uninterrupted bed after a round trip without integration.
     // The larger domain would require more than INT_MAX entries in a dense tile map.
     for (int span : {15, 50001}) {

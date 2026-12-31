@@ -205,10 +205,23 @@ static std::ostream& WritePosition(std::ostream& out, const Point& p, const ChVe
     return out;
 }
 
+// Snapshot the coordinate frames along with the offsets before starting the writer.
+struct ParticleOrigins {
+    ChVector3d base;
+    thrust::host_vector<SphTile> tiles;
+
+    ChVector3d operator[](size_t i) const {
+        if (tiles.empty())
+            return base;
+        const auto& t = tiles[i];
+        return ChVector3d(t.x, t.y, t.z);
+    }
+};
+
 // Worker function to output CRM information for markers in specified range.
 void SaveFileCRM(const std::string& filename,
                  OutputLevel level,
-                 const ChVector3d& origin,
+                 const ParticleOrigins& origins,
                  const thrust::host_vector<Real4>& pos,
                  const thrust::host_vector<Real3>& vel,
                  const thrust::host_vector<Real4>& acc,
@@ -242,11 +255,11 @@ void SaveFileCRM(const std::string& filename,
 
         switch (level) {
             case OutputLevel::STATE:
-                WritePosition(file, p, origin) << ", " << v_len << ", " << a_len << '\n';
+                WritePosition(file, p, origins[i]) << ", " << v_len << ", " << a_len << '\n';
                 break;
             case OutputLevel::STATE_PRESSURE: {
                 const auto& rp = rhoPresMu[i];
-                WritePosition(file, p, origin) << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", " << rp.y << '\n';
+                WritePosition(file, p, origins[i]) << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", " << rp.y << '\n';
                 break;
             }
             case OutputLevel::CRM_FULL: {
@@ -254,9 +267,9 @@ void SaveFileCRM(const std::string& filename,
                 const auto& tn = tau_normal[i];
                 const auto& ts = tau_shear[i];
                 const auto& pcEvSv_i = pcEvSv[i];
-                WritePosition(file, p, origin) << ", " << p.w << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", "
-                                               << tn.x << ", " << tn.y << ", " << tn.z << ", " << ts.x << ", " << ts.y << ", " << ts.z
-                                               << ", " << pcEvSv_i.x << ", " << pcEvSv_i.y << ", " << pcEvSv_i.z << '\n';
+                WritePosition(file, p, origins[i]) << ", " << p.w << ", " << v.x << ", " << v.y << ", " << v.z << ", " << v_len << ", " << a_len << ", " << rp.x << ", " << tn.x
+                                                   << ", " << tn.y << ", " << tn.z << ", " << ts.x << ", " << ts.y << ", " << ts.z << ", " << pcEvSv_i.x << ", " << pcEvSv_i.y
+                                                   << ", " << pcEvSv_i.z << '\n';
                 break;
             }
         }
@@ -275,7 +288,7 @@ static int4 FindMarkerGroup(const thrust::host_vector<int4>& groups, MarkerType 
 void SaveAllCRM(const std::string& dir,
                 int frame,
                 OutputLevel level,
-                const ChVector3d& origin,
+                const ParticleOrigins& origins,
                 bool streaming,
                 const thrust::host_vector<Real4>& pos,
                 const thrust::host_vector<Real3>& vel,
@@ -290,7 +303,7 @@ void SaveAllCRM(const std::string& dir,
         if (begin == end)
             return;
         auto filename = dir + "/" + name + std::to_string(frame) + ".csv";
-        SaveFileCRM(filename, level, origin, pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv, begin, end);
+        SaveFileCRM(filename, level, origins, pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv, begin, end);
     };
 
     const auto fluid = FindMarkerGroup(referenceArray, MarkerType::SPH_PARTICLE);
@@ -309,12 +322,12 @@ void SaveAllCRM(const std::string& dir,
 }
 
 void saveParticleDataCRM(const std::string& dir, OutputLevel level, FsiDataManager& data_mgr) {
-    saveParticleDataCRM(dir, level,                                                                             //
-                        data_mgr.sphMarkers_D->posRadD, data_mgr.sphMarkers_D->velMasD,                         //
-                        data_mgr.derivVelRhoOriginalD, data_mgr.sphMarkers_D->rhoPresMuD,                       //
-                        data_mgr.sphMarkers_D->tauXxYyZzD, data_mgr.sphMarkers_D->tauXyXzYzD,                   //
-                        data_mgr.sphMarkers_D->pcEvSvD, data_mgr.referenceArray, data_mgr.referenceArray_FEA,    //
-                        data_mgr.terrain_origin, data_mgr.streaming);
+    saveParticleDataCRM(dir, level,                                                                            //
+                        data_mgr.sphMarkers_D->posRadD, data_mgr.sphMarkers_D->velMasD,                        //
+                        data_mgr.derivVelRhoOriginalD, data_mgr.sphMarkers_D->rhoPresMuD,                      //
+                        data_mgr.sphMarkers_D->tauXxYyZzD, data_mgr.sphMarkers_D->tauXyXzYzD,                  //
+                        data_mgr.sphMarkers_D->pcEvSvD, data_mgr.referenceArray, data_mgr.referenceArray_FEA,  //
+                        data_mgr.terrain_origin, data_mgr.streaming, data_mgr.sphMarkers_D->tiles);
 }
 
 void saveParticleDataCRM(const std::string& dir,
@@ -329,7 +342,9 @@ void saveParticleDataCRM(const std::string& dir,
                          const thrust::host_vector<int4>& referenceArray,
                          const thrust::host_vector<int4>& referenceArrayFEA,
                          const ChVector3d& origin,
-                         bool streaming) {
+                         bool streaming,
+                         const thrust::device_vector<SphTile>& tiles) {
+    ParticleOrigins origins{origin, tiles};
     thrust::host_vector<Real4> pos = posRadD;
     thrust::host_vector<Real3> vel = velMasD;
     thrust::host_vector<Real4> acc = derivVelRhoD;
@@ -348,14 +363,14 @@ void saveParticleDataCRM(const std::string& dir,
 
     // Do not queue full terrain snapshots if disk writes lag behind simulation.
     if (streaming) {
-        SaveAllCRM(dir, frame, level, origin, true, pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv, referenceArray, referenceArrayFEA);
+        SaveAllCRM(dir, frame, level, origins, true, pos, vel, acc, rhoPresMu, tau_normal, tau_shear, pcEvSv, referenceArray, referenceArrayFEA);
         return;
     }
 
     // The detached worker owns one snapshot shared by all marker groups.
-    std::thread th(SaveAllCRM, dir, frame, level, origin, streaming,                             //
-                   std::move(pos), std::move(vel), std::move(acc), std::move(rhoPresMu),        //
-                   std::move(tau_normal), std::move(tau_shear), std::move(pcEvSv),              //
+    std::thread th(SaveAllCRM, dir, frame, level, std::move(origins), streaming,          //
+                   std::move(pos), std::move(vel), std::move(acc), std::move(rhoPresMu),  //
+                   std::move(tau_normal), std::move(tau_shear), std::move(pcEvSv),        //
                    referenceArray, referenceArrayFEA);
     th.detach();
 }
@@ -510,8 +525,8 @@ void saveSolidData(const std::string& dir,
 // -----------------------------------------------------------------------------
 
 void writeParticleFileCSV(const std::string& filename, FsiDataManager& data_mgr) {
-    writeParticleFileCSV(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.sphMarkers_D->velMasD, data_mgr.sphMarkers_D->rhoPresMuD,
-                         data_mgr.referenceArray, data_mgr.terrain_origin);
+    writeParticleFileCSV(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.sphMarkers_D->velMasD, data_mgr.sphMarkers_D->rhoPresMuD, data_mgr.referenceArray,
+                         data_mgr.terrain_origin, data_mgr.sphMarkers_D->tiles);
 }
 
 void writeParticleFileCSV(const std::string& outfilename,
@@ -519,7 +534,9 @@ void writeParticleFileCSV(const std::string& outfilename,
                           thrust::device_vector<Real3>& velMasD,
                           thrust::device_vector<Real4>& rhoPresMuD,
                           thrust::host_vector<int4>& referenceArray,
-                          const ChVector3d& origin) {
+                          const ChVector3d& origin,
+                          const thrust::device_vector<SphTile>& tiles) {
+    ParticleOrigins origins{origin, tiles};
     thrust::host_vector<Real4> posRadH = posRadD;
     thrust::host_vector<Real3> velMasH = velMasD;
     thrust::host_vector<Real4> rhoPresMuH = rhoPresMuD;
@@ -539,8 +556,8 @@ void writeParticleFileCSV(const std::string& outfilename,
         Real3 vel = velMasH[i] + mR3(Real(1e-20));
 
         Real velMag = length(vel);
-        WritePosition(ss, pos, origin) << ", " << vel.x + eps << ", " << vel.y + eps << ", " << vel.z + eps << ", " << velMag + eps << ", " << rP.x << ", "
-           << rP.y + eps << std::endl;
+        WritePosition(ss, pos, origins[i]) << ", " << vel.x + eps << ", " << vel.y + eps << ", " << vel.z + eps << ", " << velMag + eps << ", " << rP.x << ", " << rP.y + eps
+                                           << std::endl;
     }
 
     ofile << ss.str();
@@ -550,10 +567,15 @@ void writeParticleFileCSV(const std::string& outfilename,
 // -----------------------------------------------------------------------------
 
 void writeParticleFileJSON(const std::string& filename, FsiDataManager& data_mgr) {
-    writeParticleFileJSON(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.referenceArray, data_mgr.terrain_origin);
+    writeParticleFileJSON(filename, data_mgr.sphMarkers_D->posRadD, data_mgr.referenceArray, data_mgr.terrain_origin, data_mgr.sphMarkers_D->tiles);
 }
 
-void writeParticleFileJSON(const std::string& outfilename, thrust::device_vector<Real4>& posRadD, thrust::host_vector<int4>& referenceArray, const ChVector3d& origin) {
+void writeParticleFileJSON(const std::string& outfilename,
+                           thrust::device_vector<Real4>& posRadD,
+                           thrust::host_vector<int4>& referenceArray,
+                           const ChVector3d& origin,
+                           const thrust::device_vector<SphTile>& tiles) {
+    ParticleOrigins origins{origin, tiles};
     thrust::host_vector<Real4> posRadH = posRadD;
 
     const auto fluid = FindMarkerGroup(referenceArray, MarkerType::SPH_PARTICLE);
@@ -562,7 +584,7 @@ void writeParticleFileJSON(const std::string& outfilename, thrust::device_vector
     for (int i = fluid.x; i < fluid.y; ++i) {
         if (i != fluid.x)
             ofile << ",\n";
-        WritePosition(ofile << "[", posRadH[i], origin) << "]";
+        WritePosition(ofile << "[", posRadH[i], origins[i]) << "]";
     }
     ofile << "\n]\n";
 }

@@ -28,6 +28,7 @@
 #include "chrono/gpu/ChGpuRuntime.h"
 
 #include "chrono_fsi/sph/ChFsiParamsSPH.h"
+#include "chrono_fsi/sph/physics/SphTileCoordinates.h"
 #include "chrono_fsi/sph/math/SphCustomMath.cuh"
 
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
@@ -351,20 +352,18 @@ __device__ inline Real MinimumImageShift(Real dist, Real period) {
     return MinimumImageShiftMultiPeriod(dist, period);
 }
 
+__device__ inline Real3 ResolveOverlap(Real3 d) {
+    const Real min_dist = paramsD.epsMinMarkersDis * paramsD.h;
+    return d.x * d.x + d.y * d.y + d.z * d.z < min_dist * min_dist ? mR3(min_dist, 0, 0) : d;
+}
+
 __device__ inline Real3 Modify_Local_PosB(Real3& b, Real3 a) {
     Real3 dist3 = a - b;
     b.x += MinimumImageShift(dist3.x, paramsD.x_periodic ? paramsD.boxDims.x : Real(0));
     b.y += MinimumImageShift(dist3.y, paramsD.y_periodic ? paramsD.boxDims.y : Real(0));
     b.z += MinimumImageShift(dist3.z, paramsD.z_periodic ? paramsD.boxDims.z : Real(0));
 
-    dist3 = a - b;
-    // modifying the markers perfect overlap
-    Real dd = dist3.x * dist3.x + dist3.y * dist3.y + dist3.z * dist3.z;
-    Real MinD = paramsD.epsMinMarkersDis * paramsD.h;
-    Real sq_MinD = MinD * MinD;
-    if (dd < sq_MinD) {
-        dist3 = mR3(MinD, 0, 0);
-    }
+    dist3 = ResolveOverlap(a - b);
     b = a - dist3;
     return (dist3);
 }
@@ -395,6 +394,32 @@ __device__ inline int3 calcGridPos(Real3 p) {
     gridPos.y = (int)floor((p.y - paramsD.worldOrigin.y) / (paramsD.cellSize.y));
     gridPos.z = (int)floor((p.z - paramsD.worldOrigin.z) / (paramsD.cellSize.z));
     return gridPos;
+}
+
+// A null tile array means positions are already in the solver frame.
+__device__ inline Real3 SolverPosition(Real3 offset, const SphTile* tiles, uint i, SphGridOrigin origin = {}) {
+    if (tiles) {
+        const auto& t = tiles[i];
+        return mR3((t.x - origin.x) + offset.x, (t.y - origin.y) + offset.y, (t.z - origin.z) + offset.z);
+    }
+    return offset;
+}
+
+__device__ inline int3 SolverCell(Real3 p, const SphTile* tiles, uint i, SphGridOrigin origin = {}) {
+    if (tiles) {
+        const auto& t = tiles[i];
+        const auto& o = paramsD.worldOrigin;
+        const auto& w = paramsD.cellSize;
+        return mI3(SphTile::Cell(t.x, p.x, origin.x + o.x, w.x), SphTile::Cell(t.y, p.y, origin.y + o.y, w.y), SphTile::Cell(t.z, p.z, origin.z + o.z, w.z));
+    }
+    return calcGridPos(p);
+}
+
+__device__ inline Real3 SolverDistance(Real3 a, Real3 b, const SphTile* tiles, uint i, uint j) {
+    // Coordinate tiles are restricted to nonperiodic CRM.
+    if (tiles)
+        return ResolveOverlap(tiles[i].Difference(a, tiles[j], b));
+    return Distance(a, b);
 }
 
 /// Reduce a bin index to the valid range [0, n).
