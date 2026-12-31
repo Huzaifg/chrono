@@ -12,6 +12,12 @@ The following features are available in this fork and have yet to land in upstre
 
 <!-- Add each fork feature with its PR link and three bullets. Remove it when upstream main includes it. -->
 
+### Stable CRM forces at zero pressure · [PR #10](https://github.com/Huzaifg/chrono/pull/10)
+
+- In μ(I) soil, a small stress trace can remain after pressure is clamped to zero.
+- The solver ignores roundoff in that trace so it cannot trigger an artificial tensile force from a neighbor.
+- The check runs once per particle and leaves resolved tension and Modified Cam Clay unchanged.
+
 ### Resident tile lookup for CRM terrain · [PR #9](https://github.com/Huzaifg/chrono/pull/9)
 
 - Shared windows search a sorted list of resident tiles. The lookup uses no memory for gaps between vehicles.
